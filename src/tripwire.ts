@@ -10,13 +10,14 @@
  * `it('<title>', fn)` in the fix's companion commit, and say in the comment above it what it now
  * guards. Never relax the assertion instead (the README's "Tripwires").
  *
- * Every tripwire goes through here. ESLint refuses a bare `it.failing` / `test.failing` anywhere
- * else (.eslintrc.js), so `grep -rn "tripwire(" scenarios` lists every open tripwire and its issue. */
+ * Every tripwire goes through here. ESLint refuses `.failing` anywhere else (.eslintrc.js), so
+ * `grep -rn "tripwire('" scenarios` lists every open tripwire and its issue. */
 
 /* `<repo>#<number>` for a nominal-systems repo (`dmi-api#379`), or `<owner>/<repo>#<number>`.
  * The type rejects a placeholder ('not yet filed') or a comment URL (`…/issues/29#issuecomment-…`)
  * at compile time; ISSUE_REF below rejects what the type lets through, such as prose around a
- * reference, when the scenario file loads. */
+ * reference, when the scenario file loads. Both check the form only: whether the issue is the
+ * right one, and open, is for review. */
 export type IssueRef = `${string}#${number}`
 
 const ISSUE_REF = /^([a-z0-9-]+\/)?[a-z0-9-]+#[1-9]\d*$/

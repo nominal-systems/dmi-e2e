@@ -1,8 +1,8 @@
 # Working in dmi-e2e
 
 Guidance for AI-assisted sessions in this repo. [README.md](README.md) documents the harness itself —
-how to run it, every environment variable, the tripwires it carries. This file is about how to
-**change** this repo without degrading the gate. The rules below were each learned the hard way; the
+how to run it, every environment variable, what a tripwire is and how to list them. This file is
+about how to **change** this repo without degrading the gate. The rules below were each learned the hard way; the
 short version is that this suite's only product is a trustworthy red.
 
 ## What this repo is
@@ -29,9 +29,10 @@ green; the assertions were decorative. So:
   deleted in-range interpretation serialises as `null`, not `undefined`.
 - **A defect the suite finds gets a tripwire.** Write the test for the *correct* behaviour, declare
   it with `tripwire('<repo>#<n>', title, fn)` (`src/tripwire.ts`), and state in its comment what it
-  expects, what happens today and why. Name the issue it waits for: a defect with no issue gets
-  one filed first. Pair it with a passing test that proves the path is live, because a tripwire
-  cannot tell "still broken" from "never ran". When the fix lands, make it a plain `it` in the
+  expects, what happens today and why. Name the issue it waits for. If there is none, draft one
+  and hand it to the human running the session, who decides where it is filed; the tripwire lands
+  once the issue exists. Pair it with a passing test that proves the path is live, because a
+  tripwire cannot tell "still broken" from "never ran". When the fix lands, make it a plain `it` in the
   companion commit and keep the test as a regression guard.
 - **Never "fix" a red build by relaxing an assertion.** See the README's section of the same name —
   reds here are usually the suite doing its job.

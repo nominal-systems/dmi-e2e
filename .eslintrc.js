@@ -25,14 +25,15 @@ module.exports = {
       ignoreRestSiblings: true
     }],
     // A tripwire names the issue it waits for, so it goes through src/tripwire.ts, never a bare
-    // `.failing`. Both forms: `it.failing(…)` and `it.only.failing(…)`, for every jest alias.
+    // `.failing`. Any `.failing` or `['failing']`, whatever it is read from: `it`, `test`, an alias
+    // of either, `it.only`, a cast. Nothing else in the harness has a property of that name.
     'no-restricted-syntax': ['error',
       {
-        selector: "MemberExpression[property.name='failing'][object.name=/^(it|test|fit|xit|xtest)$/]",
+        selector: "MemberExpression[property.name='failing'], MemberExpression[property.value='failing']",
         message: "A tripwire names its issue: use tripwire('<repo>#<n>', title, fn) from src/tripwire.ts, not a bare .failing."
       },
       {
-        selector: "MemberExpression[property.name='failing'][object.type='MemberExpression'][object.object.name=/^(it|test)$/]",
+        selector: "ObjectPattern > Property[key.name='failing']",
         message: "A tripwire names its issue: use tripwire('<repo>#<n>', title, fn) from src/tripwire.ts, not a bare .failing."
       }
     ]

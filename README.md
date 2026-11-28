@@ -985,7 +985,9 @@ Six GitHub Actions workflows run the suites: `e2e.yml` the fast suite, and one w
 (`e2e-idexx.yml`, `e2e-antech-v3.yml`, `e2e-zoetis.yml`, `e2e-antech-v6.yml`,
 `e2e-wisdom-panel.yml`). Each loop has a workflow of its own because it needs a `paths:` filter, and
 those are per workflow, not per job — a filter in `e2e.yml` would gate the fast suite too. Each
-loop workflow's header comment carries its reasoning.
+loop workflow's header comment carries its reasoning. Every workflow typechecks the harness before it
+runs a suite, and `e2e.yml` lints it too (`npm run lint`, which carries the tripwire rule:
+"Tripwires").
 
 - **Push to `main`**: every workflow, always.
 - **Pull request**: the fast suite always. A loop only when the harness or a mock (`src/`), compose,
@@ -1125,7 +1127,7 @@ src/
   wisdom-panel-mock/server.js the wisdom-panel mock provider (zero-dependency Node HTTP server)
   published-common/           the build context DMI_ENGINE_COMMON_DIR defaults to: "no checkout"
   poll.ts                     pollUntil, and the order/report/event waits the full-system scenarios share
-  tripwire.ts                 tripwire(issue, title, fn): a test for a defect still open, named by its issue ("Tripwires")
+  tripwire.ts                 tripwire(issue, title, fn, timeout?): a test for a defect still open, named by its issue ("Tripwires")
   report/summary-reporter.js  jest reporter: writes reports/<suite>/summary.json when the run ends
   report/report.ts            run.json at setup, the run index, publishing to the nginx directory
   report/publish.ts           `npm run report:publish`
@@ -1185,14 +1187,15 @@ tripwire('dmi-engine-idexx-integration#93', 'the order is reported SUBMITTED', a
 // jest: ✓ the order is reported SUBMITTED [dmi-engine-idexx-integration#93]
 ```
 
-The issue is `<repo>#<n>` for a nominal-systems repo, or `<owner>/<repo>#<n>`. Nothing else is
+The issue is `<repo>#<n>` for a nominal-systems repo, or `<owner>/<repo>#<n>`, and only that form is
 accepted: the parameter's type refuses a placeholder or a comment URL at `npm run typecheck`, the
-helper throws when the scenario file loads on anything else, such as prose around a reference, and
-`npm run lint` refuses a bare `it.failing` / `test.failing`, so no tripwire skips the helper. A
-defect with no issue gets one filed before its tripwire lands. Each tripwire's comment says what it
-expects, what happens today and why, so a fix can be matched to it, and the fix's companion commit
-here turns the tripwire into a plain `it`, which stays on as a regression guard. The
-tenant-isolation suite is the worked example: every defect it found has been fixed upstream
+helper throws when the scenario file loads on any other text, such as prose around a reference, and
+`npm run lint` refuses `.failing` anywhere else, so a tripwire does not skip the helper by accident.
+What the form cannot tell is whether the issue is the right one and still open: that is for review.
+A defect with no issue waits for one to be filed before its tripwire lands. Each tripwire's comment
+says what it expects, what happens today and why, so a fix can be matched to it, and the fix's
+companion commit here turns the tripwire into a plain `it`, which stays on as a regression guard.
+The tenant-isolation suite is the worked example: every defect it found has been fixed upstream
 ([dmi-api#347](https://github.com/nominal-systems/dmi-api/pull/347),
 [dmi-api#361](https://github.com/nominal-systems/dmi-api/pull/361)), and all its tests are now
 guards.
@@ -1200,7 +1203,7 @@ guards.
 The open tripwires, and the issue each one waits for:
 
 ```bash
-grep -rn "tripwire(" scenarios
+grep -rn "tripwire('" scenarios
 ```
 
 ### Do not "fix" a red build by relaxing an assertion
