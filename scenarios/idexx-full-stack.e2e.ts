@@ -673,11 +673,12 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
       expect({ status: record.status, hasBody: 'body' in record }).toEqual({ status: 200, hasBody: false })
     }, 30_000)
 
-    it('over 1,000 matching records the total stops at 1,000 and says it is capped; at or under, it is exact (nominal-systems/dmi-api#408)', async () => {
+    it('up to 1,000 matching records the total is exact; past 1,000 it stops at 1,000 and says it is capped (nominal-systems/dmi-api#408)', async () => {
       /* An exact count reads every matching record, which over a busy day exhausted the database's
        * throughput, so the count stops one past 1,000 and the answer says so. The records are made
        * here: 1,001 device lookups, in batches, since nothing in the harness writes audit records
-       * by itself. */
+       * by itself. The exact 1,000 needs the window to hold this test's records alone, which an idle
+       * loop gives it. */
       const since = await windowStart()
       for (let i = 0; i < 5; i += 1) await lookUpDevices()
       const few = await pollUntil(
@@ -692,19 +693,29 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
         totalCapped: false,
       })
 
+      /* To 1,000 exactly, the most an exact count reports; the next one is past it. */
       const startedAt = Date.now()
       const BATCH = 25
-      for (let made = 5; made < 1_001; made += BATCH) {
-        await Promise.all(Array.from({ length: Math.min(BATCH, 1_001 - made) }, async () => await lookUpDevices()))
+      for (let made = 5; made < 1_000; made += BATCH) {
+        await Promise.all(Array.from({ length: Math.min(BATCH, 1_000 - made) }, async () => await lookUpDevices()))
       }
-      console.log(`[idexx-scenario] 996 more device lookups took ${Date.now() - startedAt} ms`)
-      const many = await pollUntil(
+      console.log(`[idexx-scenario] 995 more device lookups took ${Date.now() - startedAt} ms`)
+      const atTheCap = await pollUntil(
         async () => await recordsSince(since),
-        (now) => now.totalCapped,
+        (now) => now.total >= 1_000,
         30_000,
         1_000,
       )
-      expect({ total: many.total, totalCapped: many.totalCapped, page: many.data.length }).toEqual({
+      expect({ total: atTheCap.total, totalCapped: atTheCap.totalCapped }).toEqual({ total: 1_000, totalCapped: false })
+
+      await lookUpDevices()
+      const pastIt = await pollUntil(
+        async () => await recordsSince(since),
+        (now) => now.totalCapped,
+        10_000,
+        500,
+      )
+      expect({ total: pastIt.total, totalCapped: pastIt.totalCapped, page: pastIt.data.length }).toEqual({
         total: 1_000,
         totalCapped: true,
         page: 200,
@@ -713,10 +724,9 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
   })
 
   describe('a 401 from IDEXX ends that poll, and the next poll runs (dmi-engine-idexx-integration#84)', () => {
-    /* Both of the integration's poll queues give a job three attempts, five and then ten seconds
-     * apart. A 401 or 403 cannot be cured by asking again, so since #84 the job gives up on its
-     * first attempt; before it, every refused tick cost two more calls. The repeatable job is not
-     * removed: the next tick polls again. The mock's standing 401 on the results poll counts the
+    /* Before #84 a refused poll was asked twice more, five and then ten seconds later, as any failed
+     * poll is. A 401 or 403 cannot be cured by asking again, so since #84 a poll refused with one ends
+     * there; the polls go on, and the next tick asks again. The mock's standing 401 on the results poll counts the
      * calls it answers, and its disarm reports the count. */
     it('a standing 401 on the results poll is met once per tick, not three times, and the poll after it is answered', async () => {
       const pollMs = Number(process.env.HARNESS_IDEXX_POLL_MS || 3_000)

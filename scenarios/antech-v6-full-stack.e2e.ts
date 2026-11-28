@@ -1305,42 +1305,81 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
        * fail here. */
       expect(records.some((record) => record.url.includes('/Users/v6/Login') && record.status < 400)).toBe(false)
     }, ORDER_ACK_WAIT_MS + 30_000)
+  })
 
-    it('the audit trail filtered by accession id lists this order\'s calls and no other order\'s, in either case (nominal-systems/dmi-api#407)', async () => {
-      /* `GET /admin/external-requests?accessionId=` matches the records whose `accessionIds` hold the
-       * id as given, upper-cased or lower-cased: one order's calls can store it in different cases,
-       * and an operator types it either way. This order's id is lower-case as placed
-       * (`hrn-v6-…`), so asking in upper case finds its records only through the lower-cased form.
-       * Every other order in this file has a different id, so a filter that did nothing would list
-       * their calls too, and one that matched only as given would list nothing for the upper case. */
-      async function byAccessionId (accessionId: string): Promise<{ total: number, data: Array<{ _id: string, url: string, accessionIds?: string[] }> }> {
-        return expectOk<{ total: number, data: Array<{ _id: string, url: string, accessionIds?: string[] }> }>(
-          await admin.get('/admin/external-requests', { providers: 'antech-v6', accessionId, page: 1, limit: 200 }),
-          `read the audit trail for accession id ${accessionId}`,
+  describe('the audit trail filtered by accession id (nominal-systems/dmi-api#407)', () => {
+    /* `GET /admin/external-requests?accessionId=` matches the records whose `accessionIds` hold the id
+     * as given, upper-cased or lower-cased: one order's calls can store it in different cases (Antech
+     * keeps the case the PIMS sent on the order), and an operator types it either way. Two orders of
+     * this test's own, one placed with a lower-case id and one with an upper-case id, each asked for in
+     * the other case: the first is found only through the lower-cased form, the second only through
+     * the upper-cased one. Both placements are in the unfiltered trail first, so a filter that did
+     * nothing would list the other order's placement too. */
+    interface Listing { total: number, data: Array<{ _id: string, url: string, accessionIds?: string[] }> }
+
+    async function listed (accessionId?: string): Promise<Listing> {
+      return expectOk<Listing>(
+        await admin.get('/admin/external-requests', {
+          providers: 'antech-v6',
+          integrationId: org.integrationId,
+          ...(accessionId !== undefined && { accessionId }),
+          page: 1,
+          limit: 200,
+        }),
+        `read the audit trail${accessionId !== undefined ? ` for accession id ${accessionId}` : ''}`,
+      )
+    }
+
+    function placementsOf (listing: Listing, requisitionId: string): number {
+      return listing.data.filter((record) => record.url.includes('/LabOrders/v6/Order') && (record.accessionIds ?? []).includes(requisitionId)).length
+    }
+
+    it('each of two orders is listed on its own, asked for in its own case or the other', async () => {
+      const suffix = randomUUID().slice(0, 8)
+      const lower = `hrn-v6-accession-${suffix}`
+      const upper = `HRN-V6-ACCESSION-${suffix.toUpperCase()}-B`
+      for (const requisitionId of [lower, upper]) {
+        const created = expectOk<{ status: string }>(
+          await org.api.post('/orders', payloadFor([KIDNEY_PANEL_CODE], { requisitionId }), { autoSubmitOrder: true }),
+          `place order ${requisitionId}`,
         )
+        expect(created.status).toBe('SUBMITTED')
       }
-      const asPlaced = await byAccessionId(pocRequisitionId)
-      const upperCased = await byAccessionId(pocRequisitionId.toUpperCase())
-      const unknown = await byAccessionId(`hrn-v6-no-such-order-${randomUUID().slice(0, 8)}`)
+      const everything = await pollUntil(
+        async () => await listed(),
+        (now) => placementsOf(now, lower) === 1 && placementsOf(now, upper) === 1,
+        ORDER_ACK_WAIT_MS,
+        1_000,
+      )
+      expect({ lower: placementsOf(everything, lower), upper: placementsOf(everything, upper) }).toEqual({ lower: 1, upper: 1 })
 
-      const carriesThisOrder = (record: { accessionIds?: string[] }): boolean =>
-        (record.accessionIds ?? []).some((id) => id.toLowerCase() === pocRequisitionId.toLowerCase())
+      const byCase = async (requisitionId: string, askedAs: string): Promise<Record<string, unknown>> => {
+        const listing = await listed(askedAs)
+        return {
+          itsPlacement: placementsOf(listing, requisitionId),
+          onlyItsOwn: listing.data.every((record) => (record.accessionIds ?? []).includes(requisitionId)),
+          totalIsTheListed: listing.total === listing.data.length,
+        }
+      }
+      const found = { itsPlacement: 1, onlyItsOwn: true, totalIsTheListed: true }
       expect({
-        placementListed: asPlaced.data.some((record) => record.url.includes('/LabOrders/v6/Order')),
-        everyRecordThisOrders: asPlaced.data.every(carriesThisOrder),
-        totalIsTheListed: asPlaced.total === asPlaced.data.length,
-      }).toEqual({ placementListed: true, everyRecordThisOrders: true, totalIsTheListed: true })
-      /* The same records, whichever case the operator typed. */
-      expect(upperCased.data.map((record) => record._id).sort()).toEqual(asPlaced.data.map((record) => record._id).sort())
+        lowerAsPlaced: await byCase(lower, lower),
+        lowerAskedInUpperCase: await byCase(lower, lower.toUpperCase()),
+        upperAskedInLowerCase: await byCase(upper, upper.toLowerCase()),
+      }).toEqual({ lowerAsPlaced: found, lowerAskedInUpperCase: found, upperAskedInLowerCase: found })
+      const unknown = await listed(`hrn-v6-no-such-order-${suffix}`)
       expect({ total: unknown.total, listed: unknown.data.length }).toEqual({ total: 0, listed: 0 })
-    }, 30_000)
+    }, ORDER_ACK_WAIT_MS + 30_000)
   })
 
   describe('the access token is cached across polls (dmi-engine-antech-v6-integration#69)', () => {
     /* The integration caches its access token per user and clinic, in each engine process, for 12
      * hours, and logs in again only when a call is refused with a 401: the re-login is pinned in the
      * revocation describe below, at placement. Before #69 it logged in before every request, so each
-     * orders poll and each results poll cost a login of their own. The worker answering the polls
+     * orders poll and each results poll cost a login of their own. The revocation tests below lean on
+     * the cache too, since their polls are refused only while they hold a token from before the
+     * arming, but a red there reads as a revocation that did not take; this one names the logins. The
+     * worker answering the polls
      * has logged in by now (the tests above waited on both feeds), and nothing else calls Antech
      * while this test watches, so its login count must stand still while the polls go on. */
     it('three more ticks of each poll cost no login', async () => {
@@ -1742,20 +1781,24 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
         ORDER_ACK_WAIT_MS,
         1_000,
       )
-      expect(listed.map((record) => record.status)).toContain(200)
-      const fetched = listed.find((record) => record.status === 200) as { _id: string }
-      const record = expectOk<{ status: number, body: unknown }>(
-        await admin.get(`/admin/external-requests/${fetched._id}`),
-        'read the TRF fetch\'s audit record by its id',
-      )
+      /* Newest first. Each fetch serves a freshly generated form, and dmi-api keeps the first one it
+       * stored, so the oldest answered fetch is the stored form's. */
+      const answered = listed.filter((record) => record.status === 200).reverse()
+      expect(answered.length).toBeGreaterThanOrEqual(1)
+      const bodies: unknown[] = []
+      for (const fetched of answered) {
+        bodies.push(expectOk<{ body: unknown }>(
+          await admin.get(`/admin/external-requests/${fetched._id}`),
+          'read a TRF fetch\'s audit record by its id',
+        ).body)
+      }
       const manifest = expectOk<{ data: string }>(
         await org.api.get(`/orders/${draftOrderId}/manifest`),
         'read the order form dmi-api stored',
       )
-      expect({ status: record.status, body: record.body }).toEqual({
-        status: 200,
-        body: { contentType: 'application/pdf', byteLength: Buffer.from(manifest.data, 'base64').byteLength, bodyOmitted: true },
-      })
+      const stub = { contentType: 'application/pdf', byteLength: expect.any(Number), bodyOmitted: true }
+      expect(bodies).toEqual(answered.map(() => stub))
+      expect((bodies[0] as { byteLength: number }).byteLength).toBe(Buffer.from(manifest.data, 'base64').byteLength)
     }, ORDER_ACK_WAIT_MS + 30_000)
 
     it('seeding a result completes the promoted order too', async () => {
@@ -1811,11 +1854,10 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
      * integration reads anything but a positive integer as no lab: it sends no `LabID` (the mock
      * refuses another lab's) and caches the guide's answer under no lab, a key nothing has read. The
      * integration is on a provider configuration of its own that carries `IhdMnemonic`: dmi-api
-     * stores a configuration key it does not declare as it is given. The integration is never started, so it schedules no polls.
-     * Its order is on the clinic's feed all the same, so the loop's own integration acknowledges it
-     * and dmi-api records it under that integration as an order placed outside dmi, as it would any
-     * order the clinic placed at Antech directly. Nothing in this file reads orders by that pet's
-     * name, and the guide answers again once the scenario is disarmed. */
+     * stores a configuration key it does not declare as it is given. It is never started, so it
+     * schedules no polls. Its placed order is on the clinic's feed, which the loop's own integration
+     * polls; nothing in this file reads orders by that pet's name or counts the organization's
+     * orders, and the guide answers again once the scenario is disarmed. */
     afterEach(expectNothingLeftArmed)
 
     it('with the test guide failing, an order whose codes are all in IhdMnemonic is placed, and one with a code outside it is pre-ordered', async () => {
