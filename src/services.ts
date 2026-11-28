@@ -17,8 +17,9 @@ import { stacks } from './stacks'
  * invocation (`compose()` in src/containers.ts: the files, profile and project composeUp uses, the
  * project named with -p), and is first run in compose's dry-run mode: compose names the containers
  * the command would touch, and the command is refused unless every one of them is a container compose
- * lists for this slot's project. The one operation compose has no command for, pausing a single
- * replica of a replicated service, takes the container's id from that same listing.
+ * lists for this slot's project. Two operations take the containers' ids from that same listing
+ * instead: pausing a single replica of a replicated service, which compose has no command for, and
+ * starting a stopped service again, whose dry run Compose 5.1.3 cannot answer (see undoOnce).
  *
  * Nothing stays down. Each fault is entered in a ledger as it is made; `restoreServices()` undoes
  * every entry (a stopped service is started, a paused one unpaused), then waits until compose reports
@@ -255,7 +256,12 @@ async function undoOnce (entry: Disruption): Promise<void> {
   const still = containers.filter((container) => entry.containers.includes(container.name) && container.state === (entry.fault === 'stopped' ? 'exited' : 'paused'))
   if (still.length > 0) {
     if (entry.fault === 'stopped') {
-      await composeOn(['start', entry.service])
+      /* By id, from the project's own listing above, as a single replica is unpaused. Compose's dry
+       * run of `start` cannot name what it would start in Compose 5.1.3, the version on CI's runner:
+       * its dry-run client answers start's container listing from an empty cache, so it reports
+       * `service "redis" has no container to start` with the container there, and every restore of
+       * a stopped service would fail. Compose 5.8.0 answers it. */
+      await promisify(execFile)('docker', ['start', ...still.map((container) => container.id)])
     } else if (entry.replica == null) {
       await composeOn(['unpause', entry.service])
     } else {

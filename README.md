@@ -895,7 +895,10 @@ expect(paused.containers).toEqual([`${env.composeProject}-redis-1`])
   compose names the containers the command would touch, and the command is refused unless each one
   is a container compose lists for the slot's project. Pausing one replica of a replicated service
   (`pause(service, { replica: n })`) has no compose command; the container is the one compose lists
-  for that replica, and `docker pause` gets its id.
+  for that replica, and `docker pause` gets its id. A stopped service is started again the same
+  way, `docker start` with the ids of its stopped containers: in Compose 5.1.3, the version on CI's
+  runner, the dry run of `start` names no container and fails with `service "…" has no container to
+  start`.
 - **Only a stack the harness started.** With `HARNESS_MANAGE_CONTAINERS=0` the containers are
   whoever's started them, so `stop`, `pause`, `restart` and `flushRedis` refuse before they touch
   anything: `refusing to pause redis: with HARNESS_MANAGE_CONTAINERS=0 the stack is not the harness's
