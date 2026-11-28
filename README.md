@@ -772,11 +772,15 @@ image of the same rule: an **empty `<LabResults/>` is not equivalent to an absen
 `getTests` branches on falsiness and `{}` is truthy — so an order with no result yet omits the
 element entirely.
 
-**Errors go back as JSON while every success is XML**, deliberately. The integration's
-`providerErrorMapper` reads `error.response.data.error.context`, which axios only ever produces from a
-JSON body; an XML error body would leave `data` a string and send the mapper down its generic
-fallback, so a rejection test would go red without ever exercising the real branch. Same lesson as the
-Antech `ModelState` envelope.
+**Errors are XML, like every success**: `<error><message context="…">…</message></error>`, the
+dialect the live sandbox answered a duplicate acknowledge (409) and a 404 with. A validation 400 was
+not captured, so the mock's rejections extrapolate the same form. The integration's
+`providerErrorMapper` reads `error.response.data.error.context` and `.message`, which axios only
+produces from a JSON body: an XML body leaves `data` a string, so every provider error takes the
+mapper's generic branch, "A request to <path> failed with <status> status code.", and the rejection
+tests pin that surface. An earlier revision of the mock answered errors in JSON to reach the
+structured branch, at the price of a wire shape the provider never produces. A scenario armed with a
+custom `body` is the one exception: that body goes out as JSON, as given.
 
 **It validates rather than defaults**, for the same reasons the Antech mock does — and one more that
 is specific to this loop. Order placement rejects a missing animal name, species, breed, gender,
@@ -1163,8 +1167,11 @@ scenarios/
                               (dmi-api#346), the broker restarted (dmi-api#367) and dmi-api stopped
                               with a request in flight (dmi-api#399); an organization starts and stops
                               its own integration with its API key, read from the provider's side
-                              (dmi-api#424); and the integration's log names who started, stopped and
-                              deleted it (dmi-api#306)
+                              (dmi-api#424); the integration's log names who started, stopped and
+                              deleted it (dmi-api#306); a report is republished (dmi-api#388), an
+                              audit record the database refuses is stored without its body
+                              (dmi-api#332), the audit count stops at 1,000 (dmi-api#408), and a 401
+                              ends one results poll, not three (dmi-engine-idexx-integration#84)
   antech-v3-full-stack.e2e.ts the antech-v3 loop (HARNESS_FULL_STACK=1 HARNESS_STACK=antech-v3); closes end to end
   zoetis-full-stack.e2e.ts    the zoetis loop (HARNESS_FULL_STACK=1 HARNESS_STACK=zoetis); closes end to end
   antech-v6-full-stack.e2e.ts the antech-v6 loop (HARNESS_FULL_STACK=1 HARNESS_STACK=antech-v6); closes end to end,
@@ -1173,7 +1180,13 @@ scenarios/
                               a token the provider revokes is replaced at placement, a status poll
                               held past the HTTP timeout is given up on and asked again
                               (dmi-engine-antech-v6-integration#70); an engine that cannot reach
-                              Redis at start exits, and recovers once Redis is back (dmi-engine#68)
+                              Redis at start exits, and recovers once Redis is back (dmi-engine#68);
+                              the audit trail filters by accession id in either case (dmi-api#407);
+                              and, each a dmi-engine-antech-v6-integration change: the TRF's PDF is
+                              a stub in the audit trail (#68), the token is cached across polls
+                              (#69), names are fitted to Antech's rules (#92), a failed test guide
+                              leaves IhdMnemonic to decide (#77), and a non-numeric result keeps its
+                              unit (#72, with dmi-api#350)
   wisdom-panel-full-stack.e2e.ts the wisdom-panel loop (HARNESS_FULL_STACK=1 HARNESS_STACK=wisdom-panel); closes
                               end to end, and one order dmi-api cannot save does not cost the rest of its
                               batch (dmi-api#411)
