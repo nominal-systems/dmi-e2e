@@ -88,6 +88,12 @@ jobs:
         working-directory: dmi-e2e
         run: npm run typecheck
 
+      # Here, and not in every loop's workflow: lint reads no checkout but this one, and this job
+      # runs on every PR. It carries the tripwire rule (a bare `it.failing` is refused; src/tripwire.ts).
+      - name: Lint harness
+        working-directory: dmi-e2e
+        run: npm run lint
+
       - name: Run the harness
         working-directory: dmi-e2e
         run: npm run test:harness

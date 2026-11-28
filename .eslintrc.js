@@ -23,6 +23,18 @@ module.exports = {
       argsIgnorePattern: '^_',
       varsIgnorePattern: '^_',
       ignoreRestSiblings: true
-    }]
+    }],
+    // A tripwire names the issue it waits for, so it goes through src/tripwire.ts, never a bare
+    // `.failing`. Both forms: `it.failing(…)` and `it.only.failing(…)`, for every jest alias.
+    'no-restricted-syntax': ['error',
+      {
+        selector: "MemberExpression[property.name='failing'][object.name=/^(it|test|fit|xit|xtest)$/]",
+        message: "A tripwire names its issue: use tripwire('<repo>#<n>', title, fn) from src/tripwire.ts, not a bare .failing."
+      },
+      {
+        selector: "MemberExpression[property.name='failing'][object.type='MemberExpression'][object.object.name=/^(it|test)$/]",
+        message: "A tripwire names its issue: use tripwire('<repo>#<n>', title, fn) from src/tripwire.ts, not a bare .failing."
+      }
+    ]
   }
 }
