@@ -19,6 +19,7 @@ import {
   sleep,
 } from '../src/services'
 import { closePool, countOrdersForOrganization } from '../src/sql'
+import { tripwire } from '../src/tripwire'
 
 /* Full-system gate for IDEXX (HARNESS_FULL_STACK=1, HARNESS_STACK=idexx — the default):
  * dmi-api under a NORMAL NODE_ENV, wired over real MQTT/Bull/HTTP to the REAL
@@ -1247,7 +1248,7 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
        * The order sits at IDEXX submitted while dmi-api, and the PIMS, wait for input that is not
        * needed. The positive twin is the test above this describe; the plain test just above reaches
        * the state this reads. */
-      it.failing('the order is reported SUBMITTED', async () => {
+      tripwire('dmi-engine-idexx-integration#93', 'the order is reported SUBMITTED', async () => {
         expect((await storedOrder(submittedOrderId)).status).toBe('SUBMITTED')
       })
     })

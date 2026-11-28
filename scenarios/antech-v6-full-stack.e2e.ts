@@ -6,6 +6,7 @@ import { lookupRefCode } from '../src/refs'
 import { adminLogin, orderPayload, seedOrganization, SeededOrg } from '../src/seed'
 import { assertStackWhole, REDIS, restoreServices, serviceFaults, serviceLogs, waitForEveryServiceRunning, watchExits } from '../src/services'
 import { closePool, query } from '../src/sql'
+import { tripwire } from '../src/tripwire'
 
 /* Full-system gate for Antech V6 (HARNESS_FULL_STACK=1, HARNESS_STACK=antech-v6): dmi-api under a
  * NORMAL NODE_ENV, wired over real MQTT/Bull/HTTP to the REAL `dmi-engine` container — which is
@@ -1289,7 +1290,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
     it('a hawk whose breed is mapped to Antech\'s red-tailed hawk goes out as 119 Raptor / 834, not as the species Avian maps to', async () => {
       /* The breed decides the species. The hawk's breed ref is mapped to 834, a breed of 119
        * Raptor, so 119 / 834 is the only pair the provider accepts for it — and dmi-api sends it,
-       * whatever `Avian` is mapped to (53 Psittacine here). Was an `it.failing` tripwire until
+       * whatever `Avian` is mapped to (53 Psittacine here). Was a tripwire until
        * nominal-systems/dmi-api#383 (for #377): before it, dmi-api mapped species and breed
        * independently and sent 53 / 834, which the provider refused with `Invalid BreedId 834`.
        * The refs guard below pins that 834 really is filed under 119 in the catalogue the engine
@@ -2252,8 +2253,8 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
      *
      * Until nominal-systems/dmi-engine-antech-v6-integration#84 was fixed, the integration's status
      * enum was numeric while the provider sends strings, so `mapOrderStatus` matched no wire value
-     * and every polled status reached dmi-api as SUBMITTED; the `Final` test below was an
-     * `it.failing` tripwire for it. Against that code `Final` and the three rows that move the
+     * and every polled status reached dmi-api as SUBMITTED; the `Final` test below was a
+     * tripwire for it. Against that code `Final` and the three rows that move the
      * order go red naming SUBMITTED, and the guard after `Final` goes red on its precondition,
      * because `Final` left it no completed order. The `Received` and `In Progress` rows stay green
      * there by design: SUBMITTED is what they expect. */
@@ -2277,7 +2278,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
     it('the orders channel completes an order whose provider status has reached Final', async () => {
       /* A polled `Final` reaches dmi COMPLETED through the orders channel alone: no result is ever
        * seeded for this order, and the test checks that at both ends, so the results channel — the
-       * only other route to COMPLETED — cannot have done it. Was an `it.failing` tripwire until
+       * only other route to COMPLETED — cannot have done it. Was a tripwire until
        * nominal-systems/dmi-engine-antech-v6-integration#84 was fixed: the integration's status
        * enum was numeric and the provider sends the string `"Final"`, so the poll reported
        * SUBMITTED, dmi-api correctly refused SUBMITTED -> SUBMITTED as no change, and the order
@@ -3302,17 +3303,17 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
 
   /* ---- tripwires ----
    *
-   * Each asserts the CORRECT behaviour and is marked `failing` while the integration does not have
-   * it. That keeps CI green while the defect stands, and turns the test red the moment someone
-   * fixes it — at which point the `.failing` marker comes off in the same commit and the test stays
-   * on as a plain regression guard. A tripwire that PASSES is a red run: jest reports "Failing test
-   * passed even though it was supposed to fail", and the only correct response is to delete the
-   * marker, not to relax the assertion.
+   * Each asserts the CORRECT behaviour and is declared with `tripwire()` (src/tripwire.ts) while
+   * the integration does not have it. That keeps CI green while the defect stands, and turns the
+   * test red the moment someone fixes it — at which point it becomes a plain `it` in the same
+   * commit and stays on as a regression guard. A tripwire that PASSES is a red run: jest reports
+   * "Failing test passed even though it was supposed to fail", and the only correct response is to
+   * make it a plain test, not to relax the assertion.
    *
-   * Each comment names the issue that tracks its defect and states the mechanism, so a fix can be
-   * matched to its tripwire. */
+   * Each names the issue that tracks its defect (the helper's first argument, shown in its title),
+   * and its comment states the mechanism, so a fix can be matched to its tripwire. */
   describe('tripwires: behaviours the loop should have and does not', () => {
-    it.failing('POST /admin/refs/sync/<provider> stores the reference data it fetched', async () => {
+    tripwire('dmi-api#378', 'POST /admin/refs/sync/<provider> stores the reference data it fetched', async () => {
       /* EXPECTED: the admin ref sync fetches the provider's species/breeds/sexes (it does — the
        * reference-data test above reads exactly those lists over the same RPC) and upserts them as
        * provider_ref rows, which is the only way a canonical dmi ref becomes mappable to a provider
@@ -3392,7 +3393,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       expect(records.length).toBeGreaterThan(0)
     }, NEGATIVE_WAIT_MS + 60_000)
 
-    it.failing('an order for a patient with no species OR breed mapping is still placeable', async () => {
+    tripwire('dmi-engine-antech-v6-integration#88', 'an order for a patient with no species OR breed mapping is still placeable', async () => {
       /* EXPECTED: a patient whose species and breed both fail dmi-api's ref mapping still produces
        * an order — that is precisely the case the integration's fallback constants exist to serve.
        * ACTUAL: the provider refuses it.
@@ -3636,7 +3637,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
         expect((await mock.get(`/__control__/orders/${encodeURIComponent(requisitionId)}`)).status).toBe(404)
       }, NEGATIVE_WAIT_MS + 30_000)
 
-      it.failing('the integration logs in again when Antech stops accepting its token, and both polls deliver again', async () => {
+      tripwire('dmi-engine-antech-v6-integration#95', 'the integration logs in again when Antech stops accepting its token, and both polls deliver again', async () => {
         /* EXPECTED: when Antech refuses the cached token with a 401, the next orders poll and the
          * next results poll recover as a placement does: each refused poll logs in again, the new
          * token is cached, and the records waiting on each feed are delivered — a draft the clinic
@@ -3823,7 +3824,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
         expect(await dmiOrdersFor(name)).toEqual([{ status: 'SUBMITTED', externalId: atAntech[0].clinicAccessionId }])
       }, HOLD_UNDER_MS + 30_000)
 
-      it.failing('an order the provider created after dmi-api stopped waiting ends with the provider\'s id and SUBMITTED, never a bare ERROR', async () => {
+      tripwire('dmi-api#365', 'an order the provider created after dmi-api stopped waiting ends with the provider\'s id and SUBMITTED, never a bare ERROR', async () => {
         /* EXPECTED (nominal-systems/dmi-api#365's acceptance criteria): an engine RPC that times out
          * while the provider does create the order leaves dmi-api with the provider's order id on it
          * and the order in a correct state, never a bare ERROR with no ids: every dmi order for it
