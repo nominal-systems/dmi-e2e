@@ -383,6 +383,60 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
     })
   })
 
+  describe('an operator republishes a report (nominal-systems/dmi-api#388)', () => {
+    /* `POST /admin/reports/:id/republish` publishes the report as it now stands as a new
+     * `report:updated` event, for a PIMS that lost the first one, and answers with that event. It
+     * refuses a report with no results yet (every order gets an empty one when it is created, and
+     * production never emits one), and a `sourceEventId` that is another report's event. */
+    it('a report with results is republished as a new report:updated event the PIMS can read', async () => {
+      const republished = await admin.post(`/admin/reports/${reportId}/republish`, {})
+      expect(republished.status).toBe(201)
+      const answer = republished.body as { eventId: string, seq: number, type: string }
+      expect(answer.type).toBe('report:updated')
+
+      /* The organization's own event stream carries it, for this report, at the seq it answered. */
+      const events = expectOk<{ data: Array<{ _id: string, seq: number, type: string, data?: { reportId?: string } }> }>(
+        await org.api.get('/events', { start_seq: answer.seq - 1, limit: 10 }),
+        'read the event stream from the republished event on',
+      ).data
+      const event = events.find((candidate) => candidate.seq === answer.seq)
+      expect({ id: event?._id, type: event?.type, reportId: event?.data?.reportId }).toEqual({
+        id: answer.eventId,
+        type: 'report:updated',
+        reportId,
+      })
+    }, 30_000)
+
+    it('a report with no results is refused with 409, and another report\'s event as the source with 400', async () => {
+      const created = expectOk<{ id: string }>(
+        await org.api.post('/orders', refMappedOrderPayload({ testCodes: [{ code: referenceLabCode }] }), { autoSubmitOrder: true }),
+        'place an order that will get no result',
+      )
+      const emptyReport = expectOk<{ id: string }>(
+        await org.api.get(`/orders/${created.id}/report`),
+        'read the empty report',
+      )
+      const noResults = await admin.post(`/admin/reports/${emptyReport.id}/republish`, {})
+      expect({ status: noResults.status, message: noResults.body?.message }).toEqual({
+        status: 409,
+        message: `Report '${emptyReport.id}' has no results yet`,
+      })
+
+      /* The empty report's own `report:created`, offered as the source of the loop's report. */
+      const events = expectOk<{ data: Array<{ _id: string, type: string, data?: { reportId?: string } }> }>(
+        await org.api.get('/events', { start_seq: 0, limit: 1000 }),
+        'list events',
+      ).data
+      const otherReportsEvent = events.find((event) => event.type === 'report:created' && event.data?.reportId === emptyReport.id)
+      expect(otherReportsEvent).toBeDefined()
+      const wrongSource = await admin.post(`/admin/reports/${reportId}/republish`, { sourceEventId: otherReportsEvent?._id })
+      expect({ status: wrongSource.status, message: wrongSource.body?.message }).toEqual({
+        status: 400,
+        message: `Event '${otherReportsEvent?._id}' belongs to another report`,
+      })
+    }, 30_000)
+  })
+
   describe('the device rule, Exclude branch: a reference-lab-only order reaches the provider without a device', () => {
     /* The loop above executes the rule's Include half (an in-house order must carry a device), and
      * there the mock enforces the provider's side too. This is the OTHER half: the integration reads the
@@ -548,6 +602,173 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
       expect(response.status).toBe(502)
       expect(response.body.message).toBe('The engine failed to list devices: Internal server error')
     }, 30_000)
+  })
+
+  describe('the audit trail of IDEXX calls: a refused write, and the capped count (nominal-systems/dmi-api#332, #408)', () => {
+    /* Every IDEXX call the integration does not filter is stored by dmi-api in
+     * `external_requests_v3`, and a device lookup is one such call: the integration does not cache
+     * the device list, and an empty poll is filtered, so in an idle loop each lookup is one record
+     * and nothing else is written. Each test reads only the records made since it started. */
+    const DEVICES_PATH = '/api/v1/ivls/devices'
+
+    afterAll(async () => {
+      /* A test that fails midway must not leave inserts failing: disarm before closing. */
+      try {
+        await clearFailPoints()
+      } finally {
+        await closeMongo()
+      }
+    })
+
+    async function recordsSince (since: Date): Promise<{ total: number, totalCapped: boolean, data: Array<{ _id: string, url: string, status: number }> }> {
+      return expectOk<{ total: number, totalCapped: boolean, data: Array<{ _id: string, url: string, status: number }> }>(
+        await admin.get('/admin/external-requests', {
+          providers: 'idexx',
+          integrationId: org.integrationId,
+          startDate: since.toISOString(),
+          page: 1,
+          limit: 200,
+        }),
+        'read the idexx audit trail',
+      )
+    }
+
+    async function lookUpDevices (): Promise<void> {
+      expectOk(await org.api.get(`/providers/idexx/devices?integrationId=${org.integrationId}`), 'look up the devices')
+    }
+
+    /* The start of a test's window. The tests before these made device lookups too, and a record is
+     * written after its call has been answered, so a second is left for the last of them to land
+     * before the window opens, and before the next refused write is armed. */
+    async function windowStart (): Promise<Date> {
+      await sleep(1_000)
+      return new Date()
+    }
+
+    it('a record the database refuses once is stored again without its body, so the call is still recorded (nominal-systems/dmi-api#332)', async () => {
+      /* One refused insert into `external_requests_v3` (the Mongo failpoint, scoped to that
+       * collection, the throttling code Cosmos answers with). dmi-api logs the failure and stores the
+       * record again without its body. Before #332 it read the error's name, which no longer matched
+       * what the driver throws, and dropped the record with no trace. */
+      const since = await windowStart()
+      await failInserts('external_requests_v3', 1)
+      let refused = 0
+      let records: Array<{ _id: string, url: string, status: number }> = []
+      try {
+        await lookUpDevices()
+        records = await pollUntil(
+          async () => (await recordsSince(since)).data.filter((record) => record.url.includes(DEVICES_PATH)),
+          (found) => found.length > 0,
+          10_000,
+          500,
+        )
+      } finally {
+        refused = await clearFailPoints()
+      }
+      expect({ refused, recorded: records.length }).toEqual({ refused: 1, recorded: 1 })
+      const record = expectOk<Record<string, unknown>>(
+        await admin.get(`/admin/external-requests/${records[0]._id}`),
+        'read the record by its id',
+      )
+      expect({ status: record.status, hasBody: 'body' in record }).toEqual({ status: 200, hasBody: false })
+    }, 30_000)
+
+    it('over 1,000 matching records the total stops at 1,000 and says it is capped; at or under, it is exact (nominal-systems/dmi-api#408)', async () => {
+      /* An exact count reads every matching record, which over a busy day exhausted the database's
+       * throughput, so the count stops one past 1,000 and the answer says so. The records are made
+       * here: 1,001 device lookups, in batches, since nothing in the harness writes audit records
+       * by itself. */
+      const since = await windowStart()
+      for (let i = 0; i < 5; i += 1) await lookUpDevices()
+      const few = await pollUntil(
+        async () => await recordsSince(since),
+        (now) => now.data.filter((record) => record.url.includes(DEVICES_PATH)).length >= 5,
+        10_000,
+        500,
+      )
+      expect({ exact: few.total === few.data.length, atLeastFive: few.total >= 5, totalCapped: few.totalCapped }).toEqual({
+        exact: true,
+        atLeastFive: true,
+        totalCapped: false,
+      })
+
+      const startedAt = Date.now()
+      const BATCH = 25
+      for (let made = 5; made < 1_001; made += BATCH) {
+        await Promise.all(Array.from({ length: Math.min(BATCH, 1_001 - made) }, async () => await lookUpDevices()))
+      }
+      console.log(`[idexx-scenario] 996 more device lookups took ${Date.now() - startedAt} ms`)
+      const many = await pollUntil(
+        async () => await recordsSince(since),
+        (now) => now.totalCapped,
+        30_000,
+        1_000,
+      )
+      expect({ total: many.total, totalCapped: many.totalCapped, page: many.data.length }).toEqual({
+        total: 1_000,
+        totalCapped: true,
+        page: 200,
+      })
+    }, 180_000)
+  })
+
+  describe('a 401 from IDEXX ends that poll, and the next poll runs (dmi-engine-idexx-integration#84)', () => {
+    /* Both of the integration's poll queues give a job three attempts, five and then ten seconds
+     * apart. A 401 or 403 cannot be cured by asking again, so since #84 the job gives up on its
+     * first attempt; before it, every refused tick cost two more calls. The repeatable job is not
+     * removed: the next tick polls again. The mock's standing 401 on the results poll counts the
+     * calls it answers, and its disarm reports the count. */
+    it('a standing 401 on the results poll is met once per tick, not three times, and the poll after it is answered', async () => {
+      const pollMs = Number(process.env.HARNESS_IDEXX_POLL_MS || 3_000)
+      const WINDOW_MS = pollMs * 8
+      expectOk(
+        await mock.post('/__control__/scenarios', {
+          key: 'resultsLatest',
+          status: 401,
+          body: { errors: [{ errorCode: 'UNAUTHORIZED', message: 'invalid credentials' }] },
+        }),
+        'arm a standing 401 on the results poll',
+      )
+      let disarmed: { scenario: { hits: number } | null } = { scenario: null }
+      try {
+        await sleep(WINDOW_MS)
+      } finally {
+        disarmed = expectOk<{ scenario: { hits: number } | null }>(
+          await mock.delete('/__control__/scenarios/resultsLatest'),
+          'disarm the results poll\'s 401',
+        )
+      }
+      /* One call per tick, and a tick may straddle each end of the window. Three attempts per tick
+       * would be about twice that by the end of it. */
+      const ticks = Math.ceil(WINDOW_MS / pollMs)
+      const hits = disarmed.scenario?.hits ?? 0
+      console.log(`[idexx-scenario] a standing 401 on the results poll answered ${hits} calls in ${WINDOW_MS} ms (${ticks} ticks)`)
+      expect({ hits, polled: hits >= 3, oncePerTick: hits <= ticks + 2 }).toEqual({ hits, polled: true, oncePerTick: true })
+
+      /* The next poll runs and is answered: a one-shot empty answer, armed now, is taken. Disarmed in
+       * the `finally` if it never is. */
+      expectOk(
+        await mock.post('/__control__/scenarios', {
+          key: 'resultsLatest',
+          status: 200,
+          body: { count: 0, hasMoreResults: false, results: [], timestamp: new Date().toISOString() },
+          once: true,
+        }),
+        'arm a one-shot empty answer on the next results poll',
+      )
+      let stillArmed: unknown
+      try {
+        stillArmed = (await pollUntil(
+          async () => expectOk<{ scenarios: Record<string, unknown> }>(await mock.get('/__control__/scenarios'), 'list what is armed'),
+          (now) => now.scenarios.resultsLatest === undefined,
+          pollMs * 4,
+          250,
+        )).scenarios.resultsLatest
+      } finally {
+        await mock.delete('/__control__/scenarios/resultsLatest').catch(() => undefined)
+      }
+      expect({ nextPollAnswered: stillArmed === undefined }).toEqual({ nextPollAnswered: true })
+    }, 60_000)
   })
 
   /* ---- dmi-api#334 guards ----
