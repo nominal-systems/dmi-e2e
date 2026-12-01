@@ -941,10 +941,10 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
    * removes them. Each step is read from the provider's side: the integration is given an IDEXX
    * username of its own, and the mock counts the polls that carry it (GET /__control__/polls).
    *
-   * LAST IN THE FILE ON PURPOSE. The mock serves one results feed to every account, so while this
-   * integration runs it would fetch and confirm a result another test seeded, and the overlap test
-   * above counts every results poll that reaches the mock. Nothing here seeds a result, and the
-   * integration is stopped before the file ends. */
+   * AT THE END OF THE FILE ON PURPOSE, with the log block after it. The mock serves one results feed
+   * to every account, so while this integration runs it would fetch and confirm a result another
+   * test seeded, and the overlap test above counts every results poll that reaches the mock. Nothing
+   * here seeds a result, and the integration is stopped before the file ends. */
   describe('an organization starts and stops its own integration with its API key (dmi-api#424)', () => {
     const pollMs = Number(process.env.HARNESS_IDEXX_POLL_MS || 3_000)
     /* Unique per run, so a warm rerun (HARNESS_KEEP_UP) never counts a previous run's integration. */
@@ -1088,8 +1088,9 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
    * organization's key, then stopped and started again from the Admin API: newest first, the log must name the admin
    * (`Admin`, the jwt strategy's subject) twice and then the organization. The sequence does not read the same both
    * ways, so a log served oldest first fails on its entries, not only on their times. A start that finds the
-   * integration running asks nothing of the engine and must add nothing, and a delete with the organization's
-   * provider configuration is recorded too.
+   * integration running asks nothing of the engine and must add nothing, from either API. A restart is one entry,
+   * and a delete with the organization's provider configuration is recorded too. (The integration's own delete,
+   * DELETE /integrations/:id, is covered by dmi-api's unit tests.)
    *
    * Last in the file, for the reason the block above is: its integration polls the mock while it runs. */
   describe('an integration\'s log names who started and stopped it, newest first (dmi-api#306)', () => {
@@ -1097,11 +1098,14 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
     let organizationName: string
 
     interface LogEntry { id: number, action: string, actorType: string, actor: string, error: string | null, createdAt: string }
-    const readLog = async (): Promise<{ total: number, data: LogEntry[] }> =>
-      expectOk<{ total: number, data: LogEntry[] }>(
-        await admin.get(`/admin/integrations/${owner.integrationId}/log`, { limit: 50 }),
+    interface LogPage { total: number, page: number, limit: number, data: LogEntry[] }
+    const readLog = async (query: Record<string, number> = { limit: 50 }): Promise<LogPage> =>
+      expectOk<LogPage>(
+        await admin.get(`/admin/integrations/${owner.integrationId}/log`, query),
         'read the integration log',
       )
+    const summary = ({ action, actorType, actor, error }: LogEntry): Omit<LogEntry, 'id' | 'createdAt'> =>
+      ({ action, actorType, actor, error })
 
     beforeAll(async () => {
       owner = await seedOrganization(ApiClient.create(), 'idexx-log', {
@@ -1125,8 +1129,9 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
     }, 60_000)
 
     afterAll(async () => {
-      if (owner?.integrationId != null) {
-        await owner.api.post(`/integrations/${owner.integrationId}/stop`).catch(() => undefined)
+      /* With the Admin API, as the block above does, so that teardown does not depend on a route under test. */
+      if (admin != null && owner?.integrationId != null) {
+        await admin.post(`/admin/integrations/${owner.integrationId}/stop`).catch(() => undefined)
       }
     })
 
@@ -1135,21 +1140,21 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
     })
 
     it('start (organization key), stop and start (Admin API): three entries, newest first, each with its actor', async () => {
-      const steps: Array<[string, ApiClient, string, number]> = [
-        ['start', owner.api, `/integrations/${owner.integrationId}/start`, 201],
-        ['stop', admin, `/admin/integrations/${owner.integrationId}/stop`, 201],
-        ['start', admin, `/admin/integrations/${owner.integrationId}/start`, 201],
+      const steps: Array<[string, ApiClient, string, { ok: string }]> = [
+        ['organization start', owner.api, `/integrations/${owner.integrationId}/start`, { ok: 'Integration started' }],
+        ['admin stop', admin, `/admin/integrations/${owner.integrationId}/stop`, { ok: 'Integration stopped' }],
+        ['admin start', admin, `/admin/integrations/${owner.integrationId}/start`, { ok: 'Integration started' }],
       ]
-      for (const [action, client, path, status] of steps) {
+      for (const [step, client, path, body] of steps) {
         const response = await client.post(path)
-        expect({ action, status: response.status }).toEqual({ action, status })
+        expect({ step, status: response.status, body: response.body }).toEqual({ step, status: 201, body })
       }
 
       const log = await readLog()
       console.log(`[idexx-scenario] integration log -> ${JSON.stringify(log)}`)
       expect({
         total: log.total,
-        entries: log.data.map(({ action, actorType, actor, error }) => ({ action, actorType, actor, error })),
+        entries: log.data.map(summary),
       }).toEqual({
         total: 3,
         entries: [
@@ -1163,14 +1168,35 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
       expect([...times].sort((a, b) => b - a)).toEqual(times)
     }, 60_000)
 
-    it('a start that finds the integration running adds nothing to the log', async () => {
-      const response = await owner.api.post(`/integrations/${owner.integrationId}/start`)
-      expect({ status: response.status, body: response.body }).toEqual({
-        status: 201,
-        body: { ok: 'Integration is already running' },
-      })
+    it('a start that finds the integration running adds nothing to the log, from either API', async () => {
+      for (const [step, client, path] of [
+        ['organization start', owner.api, `/integrations/${owner.integrationId}/start`],
+        ['admin start', admin, `/admin/integrations/${owner.integrationId}/start`],
+      ] as Array<[string, ApiClient, string]>) {
+        const response = await client.post(path)
+        expect({ step, status: response.status, body: response.body }).toEqual({
+          step,
+          status: 201,
+          body: { ok: 'Integration is already running' },
+        })
+      }
       expect((await readLog()).total).toBe(3)
     })
+
+    /* A restart stops the integration and starts it again, but it is one action by one person: one entry. */
+    it('a restart is one entry, not a stop and a start', async () => {
+      const response = await admin.post(`/admin/integrations/${owner.integrationId}/restart`)
+      expect({ status: response.status, body: response.body }).toEqual({
+        status: 201,
+        body: { ok: 'Integration restarted' },
+      })
+
+      const log = await readLog()
+      expect({ total: log.total, newest: summary(log.data[0]) }).toEqual({
+        total: 4,
+        newest: { action: 'restart', actorType: 'admin', actor: 'Admin', error: null },
+      })
+    }, 60_000)
 
     /* Deleting a provider configuration soft-deletes its integrations without going through the integration's own
      * delete, so it records them on its own. The integration is stopped first: that delete does not stop it. */
@@ -1184,13 +1210,28 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
       const log = await readLog()
       expect({
         total: log.total,
-        newest: log.data.slice(0, 2).map(({ action, actorType, actor, error }) => ({ action, actorType, actor, error })),
+        newest: log.data.slice(0, 2).map(summary),
       }).toEqual({
-        total: 5,
+        total: 6,
         newest: [
           { action: 'delete', actorType: 'organization', actor: organizationName, error: null },
           { action: 'stop', actorType: 'organization', actor: organizationName, error: null },
         ],
+      })
+    })
+
+    /* The read's paging, through the query string and MySQL: a later page holds the entries after the first, and
+     * an id with no integration is refused. */
+    it('reads the log a page at a time, and answers 404 for an integration that does not exist', async () => {
+      const all = await readLog()
+      const second = await readLog({ page: 2, limit: 2 })
+      expect({ total: second.total, page: second.page, limit: second.limit, ids: second.data.map((entry) => entry.id) })
+        .toEqual({ total: 6, page: 2, limit: 2, ids: all.data.slice(2, 4).map((entry) => entry.id) })
+
+      const missing = await admin.get(`/admin/integrations/${randomUUID()}/log`)
+      expect({ status: missing.status, message: missing.body?.message }).toEqual({
+        status: 404,
+        message: 'The integration was not found',
       })
     })
   })
