@@ -768,8 +768,9 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
    * worker, so the next tick can only be taken by the other replica: a guard that held within one
    * process only would let it through. Compose also gives the integration's results poll lock a
    * lifetime shorter than the hold, so the lock as first taken runs out under the held poll: a lock
-   * that is not extended while its poll runs would let the other replica through as well. Last in
-   * the file, and with an order of its own, so that nothing above sees the held answer. */
+   * that is not extended while its poll runs would let the other replica through as well. After
+   * every test that seeds a result, and with an order of its own, so that nothing above sees the
+   * held answer. */
   describe('two results polls in flight deliver one batch once (dmi-engine-idexx-integration#88)', () => {
     /* The integration's results poll interval, its replica count, the lifetime of its results poll
      * lock and its HTTP timeout. src/env.ts carries none of them, so each is read the way
@@ -959,7 +960,6 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
       )
       return polls[username] ?? { results: 0, orders: 0 }
     }
-    const total = (counts: PollCounts): number => counts.results + counts.orders
     const statusOf = async (): Promise<string> =>
       expectOk<{ status: string }>(
         await owner.api.get(`/integrations/${owner.integrationId}`),
@@ -982,9 +982,10 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
     }, 60_000)
 
     afterAll(async () => {
-      /* Best-effort, as the loop's own stop is: its jobs would outlive a warm run otherwise. */
-      if (owner?.integrationId != null) {
-        await owner.api.post(`/integrations/${owner.integrationId}/stop`).catch(() => undefined)
+      /* Best-effort, as the loop's own stop is: its jobs would outlive a warm run otherwise. With the
+       * Admin API, as the loop's is, so that teardown does not depend on the route under test. */
+      if (admin != null && owner?.integrationId != null) {
+        await admin.post(`/admin/integrations/${owner.integrationId}/stop`).catch(() => undefined)
       }
     })
 
@@ -1027,7 +1028,8 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
     }, 4 * pollMs + 30_000)
 
     /* Also the measure for the stop below: a window of three intervals sees this integration poll
-     * while it runs, so the same window seeing none after the stop is evidence the polls ended. */
+     * on both channels while it runs, so the same window seeing none after the stop is evidence the
+     * polls ended. */
     it('starting it again answers that it is running, and it keeps polling', async () => {
       const response = await owner.api.post(`/integrations/${owner.integrationId}/start`)
       expect({ status: response.status, body: response.body }).toEqual({
@@ -1036,11 +1038,14 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
       })
       expect(await statusOf()).toBe('RUNNING')
 
-      const before = total(await pollsFor())
+      const before = await pollsFor()
       await sleep(3 * pollMs)
-      const after = total(await pollsFor())
-      console.log(`[idexx-scenario] polls by ${username} in three intervals while running -> ${after - before}`)
-      expect(after).toBeGreaterThan(before)
+      const after = await pollsFor()
+      console.log(`[idexx-scenario] polls by ${username} in three intervals while running -> results ${after.results - before.results}, orders ${after.orders - before.orders}`)
+      expect({ resultsPolled: after.results > before.results, ordersPolled: after.orders > before.orders }).toEqual({
+        resultsPolled: true,
+        ordersPolled: true,
+      })
     }, 3 * pollMs + 15_000)
 
     it('its own key stops it: 201 { ok }, STOPPED, and the polls end', async () => {
@@ -1070,7 +1075,7 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
     })
 
     it('a STOPPED integration starts again: RUNNING, and the polls resume', async () => {
-      const before = total(await pollsFor())
+      const before = await pollsFor()
       const response = await owner.api.post(`/integrations/${owner.integrationId}/start`)
       expect({ status: response.status, body: response.body }).toEqual({
         status: 201,
@@ -1078,8 +1083,16 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
       })
       expect(await statusOf()).toBe('RUNNING')
 
-      const polls = await pollUntil(pollsFor, (counts) => total(counts) > before, 4 * pollMs + 15_000, 500)
-      expect(total(polls)).toBeGreaterThan(before)
+      const polls = await pollUntil(
+        pollsFor,
+        (counts) => counts.results > before.results && counts.orders > before.orders,
+        4 * pollMs + 15_000,
+        500,
+      )
+      expect({ resultsPolled: polls.results > before.results, ordersPolled: polls.orders > before.orders }).toEqual({
+        resultsPolled: true,
+        ordersPolled: true,
+      })
     }, 4 * pollMs + 30_000)
   })
 
