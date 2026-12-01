@@ -1011,6 +1011,17 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
       expect(await pollsFor()).toEqual({ results: 0, orders: 0 })
     })
 
+    /* There is nothing to stop yet, so dmi-api asks nothing of the engine and leaves the status alone: a NEW
+     * integration that a stop made STOPPED would read as one that has run. */
+    it('its own key stopping it before any start answers that it has not been started, and it stays NEW', async () => {
+      const response = await owner.api.post(`/integrations/${owner.integrationId}/stop`)
+      expect({ status: response.status, body: response.body }).toEqual({
+        status: 201,
+        body: { ok: 'Integration has not been started' },
+      })
+      expect(await statusOf()).toBe('NEW')
+    })
+
     it('its own key starts it: 201 { ok }, RUNNING, and the provider sees it poll both channels', async () => {
       const response = await owner.api.post(`/integrations/${owner.integrationId}/start`)
       expect({ status: response.status, body: response.body }).toEqual({
