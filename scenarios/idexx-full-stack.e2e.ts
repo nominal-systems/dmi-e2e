@@ -768,8 +768,9 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
    * worker, so the next tick can only be taken by the other replica: a guard that held within one
    * process only would let it through. Compose also gives the integration's results poll lock a
    * lifetime shorter than the hold, so the lock as first taken runs out under the held poll: a lock
-   * that is not extended while its poll runs would let the other replica through as well. Last in
-   * the file, and with an order of its own, so that nothing above sees the held answer. */
+   * that is not extended while its poll runs would let the other replica through as well. After
+   * every test that seeds a result, and with an order of its own, so that nothing above sees the
+   * held answer. */
   describe('two results polls in flight deliver one batch once (dmi-engine-idexx-integration#88)', () => {
     /* The integration's results poll interval, its replica count, the lifetime of its results poll
      * lock and its HTTP timeout. src/env.ts carries none of them, so each is read the way
@@ -941,10 +942,10 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
    * removes them. Each step is read from the provider's side: the integration is given an IDEXX
    * username of its own, and the mock counts the polls that carry it (GET /__control__/polls).
    *
-   * LAST IN THE FILE ON PURPOSE. The mock serves one results feed to every account, so while this
-   * integration runs it would fetch and confirm a result another test seeded, and the overlap test
-   * above counts every results poll that reaches the mock. Nothing here seeds a result, and the
-   * integration is stopped before the file ends. */
+   * AT THE END OF THE FILE ON PURPOSE, with the log block after it. The mock serves one results feed
+   * to every account, so while this integration runs it would fetch and confirm a result another
+   * test seeded, and the overlap test above counts every results poll that reaches the mock. Nothing
+   * here seeds a result, and the integration is stopped before the file ends. */
   describe('an organization starts and stops its own integration with its API key (dmi-api#424)', () => {
     const pollMs = Number(process.env.HARNESS_IDEXX_POLL_MS || 3_000)
     /* Unique per run, so a warm rerun (HARNESS_KEEP_UP) never counts a previous run's integration. */
@@ -959,7 +960,6 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
       )
       return polls[username] ?? { results: 0, orders: 0 }
     }
-    const total = (counts: PollCounts): number => counts.results + counts.orders
     const statusOf = async (): Promise<string> =>
       expectOk<{ status: string }>(
         await owner.api.get(`/integrations/${owner.integrationId}`),
@@ -982,9 +982,10 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
     }, 60_000)
 
     afterAll(async () => {
-      /* Best-effort, as the loop's own stop is: its jobs would outlive a warm run otherwise. */
-      if (owner?.integrationId != null) {
-        await owner.api.post(`/integrations/${owner.integrationId}/stop`).catch(() => undefined)
+      /* Best-effort, as the loop's own stop is: its jobs would outlive a warm run otherwise. With the
+       * Admin API, as the loop's is, so that teardown does not depend on the route under test. */
+      if (admin != null && owner?.integrationId != null) {
+        await admin.post(`/admin/integrations/${owner.integrationId}/stop`).catch(() => undefined)
       }
     })
 
@@ -1010,6 +1011,17 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
       expect(await pollsFor()).toEqual({ results: 0, orders: 0 })
     })
 
+    /* There is nothing to stop yet, so dmi-api asks nothing of the engine and leaves the status alone: a NEW
+     * integration that a stop made STOPPED would read as one that has run. */
+    it('its own key stopping it before any start answers that it has not been started, and it stays NEW', async () => {
+      const response = await owner.api.post(`/integrations/${owner.integrationId}/stop`)
+      expect({ status: response.status, body: response.body }).toEqual({
+        status: 201,
+        body: { ok: 'Integration has not been started' },
+      })
+      expect(await statusOf()).toBe('NEW')
+    })
+
     it('its own key starts it: 201 { ok }, RUNNING, and the provider sees it poll both channels', async () => {
       const response = await owner.api.post(`/integrations/${owner.integrationId}/start`)
       expect({ status: response.status, body: response.body }).toEqual({
@@ -1027,7 +1039,8 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
     }, 4 * pollMs + 30_000)
 
     /* Also the measure for the stop below: a window of three intervals sees this integration poll
-     * while it runs, so the same window seeing none after the stop is evidence the polls ended. */
+     * on both channels while it runs, so the same window seeing none after the stop is evidence the
+     * polls ended. */
     it('starting it again answers that it is running, and it keeps polling', async () => {
       const response = await owner.api.post(`/integrations/${owner.integrationId}/start`)
       expect({ status: response.status, body: response.body }).toEqual({
@@ -1036,11 +1049,14 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
       })
       expect(await statusOf()).toBe('RUNNING')
 
-      const before = total(await pollsFor())
+      const before = await pollsFor()
       await sleep(3 * pollMs)
-      const after = total(await pollsFor())
-      console.log(`[idexx-scenario] polls by ${username} in three intervals while running -> ${after - before}`)
-      expect(after).toBeGreaterThan(before)
+      const after = await pollsFor()
+      console.log(`[idexx-scenario] polls by ${username} in three intervals while running -> results ${after.results - before.results}, orders ${after.orders - before.orders}`)
+      expect({ resultsPolled: after.results > before.results, ordersPolled: after.orders > before.orders }).toEqual({
+        resultsPolled: true,
+        ordersPolled: true,
+      })
     }, 3 * pollMs + 15_000)
 
     it('its own key stops it: 201 { ok }, STOPPED, and the polls end', async () => {
@@ -1070,7 +1086,7 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
     })
 
     it('a STOPPED integration starts again: RUNNING, and the polls resume', async () => {
-      const before = total(await pollsFor())
+      const before = await pollsFor()
       const response = await owner.api.post(`/integrations/${owner.integrationId}/start`)
       expect({ status: response.status, body: response.body }).toEqual({
         status: 201,
@@ -1078,8 +1094,169 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
       })
       expect(await statusOf()).toBe('RUNNING')
 
-      const polls = await pollUntil(pollsFor, (counts) => total(counts) > before, 4 * pollMs + 15_000, 500)
-      expect(total(polls)).toBeGreaterThan(before)
+      const polls = await pollUntil(
+        pollsFor,
+        (counts) => counts.results > before.results && counts.orders > before.orders,
+        4 * pollMs + 15_000,
+        500,
+      )
+      expect({ resultsPolled: polls.results > before.results, ordersPolled: polls.orders > before.orders }).toEqual({
+        resultsPolled: true,
+        ordersPolled: true,
+      })
     }, 4 * pollMs + 30_000)
+  })
+
+  /* dmi-api#306: every start, stop, restart and delete of an integration is logged with who asked for it, and the
+   * Admin API reads the log back newest first (GET /admin/integrations/:id/log). The integration is started with the
+   * organization's key, then stopped and started again from the Admin API: newest first, the log must name the admin
+   * (`Admin`, the jwt strategy's subject) twice and then the organization. The sequence does not read the same both
+   * ways, so a log served oldest first fails on its entries, not only on their times. A start that finds the
+   * integration running asks nothing of the engine and must add nothing, from either API. A restart is one entry,
+   * and a delete with the organization's provider configuration is recorded too. (The integration's own delete,
+   * DELETE /integrations/:id, is covered by dmi-api's unit tests.)
+   *
+   * Last in the file, for the reason the block above is: its integration polls the mock while it runs. */
+  describe('an integration\'s log names who started and stopped it, newest first (dmi-api#306)', () => {
+    let owner: SeededOrg
+    let organizationName: string
+
+    interface LogEntry { id: number, action: string, actorType: string, actor: string, error: string | null, createdAt: string }
+    interface LogPage { total: number, page: number, limit: number, data: LogEntry[] }
+    const readLog = async (query: Record<string, number> = { limit: 50 }): Promise<LogPage> =>
+      expectOk<LogPage>(
+        await admin.get(`/admin/integrations/${owner.integrationId}/log`, query),
+        'read the integration log',
+      )
+    const summary = ({ action, actorType, actor, error }: LogEntry): Omit<LogEntry, 'id' | 'createdAt'> =>
+      ({ action, actorType, actor, error })
+
+    beforeAll(async () => {
+      owner = await seedOrganization(ApiClient.create(), 'idexx-log', {
+        providerId: 'idexx',
+        configuration: {
+          orderingBaseUrl: env.idexx.orderingBaseUrl,
+          resultBaseUrl: env.idexx.resultBaseUrl,
+          'X-Pims-Id': env.idexx.pimsId,
+          'X-Pims-Version': env.idexx.pimsVersion,
+        },
+        integrationOptions: {
+          username: `log-${randomUUID().slice(0, 8)}`,
+          password: env.idexx.password,
+          locale: env.idexx.locale,
+        },
+      })
+      organizationName = expectOk<{ name: string }>(
+        await owner.jwt.get(`/organizations/${owner.organizationId}`),
+        'read the organization',
+      ).name
+    }, 60_000)
+
+    afterAll(async () => {
+      /* With the Admin API, as the block above does, so that teardown does not depend on a route under test. */
+      if (admin != null && owner?.integrationId != null) {
+        await admin.post(`/admin/integrations/${owner.integrationId}/stop`).catch(() => undefined)
+      }
+    })
+
+    it('a new integration has an empty log', async () => {
+      expect(await readLog()).toMatchObject({ total: 0, data: [] })
+    })
+
+    it('start (organization key), stop and start (Admin API): three entries, newest first, each with its actor', async () => {
+      const steps: Array<[string, ApiClient, string, { ok: string }]> = [
+        ['organization start', owner.api, `/integrations/${owner.integrationId}/start`, { ok: 'Integration started' }],
+        ['admin stop', admin, `/admin/integrations/${owner.integrationId}/stop`, { ok: 'Integration stopped' }],
+        ['admin start', admin, `/admin/integrations/${owner.integrationId}/start`, { ok: 'Integration started' }],
+      ]
+      for (const [step, client, path, body] of steps) {
+        const response = await client.post(path)
+        expect({ step, status: response.status, body: response.body }).toEqual({ step, status: 201, body })
+      }
+
+      const log = await readLog()
+      console.log(`[idexx-scenario] integration log -> ${JSON.stringify(log)}`)
+      expect({
+        total: log.total,
+        entries: log.data.map(summary),
+      }).toEqual({
+        total: 3,
+        entries: [
+          { action: 'start', actorType: 'admin', actor: 'Admin', error: null },
+          { action: 'stop', actorType: 'admin', actor: 'Admin', error: null },
+          { action: 'start', actorType: 'organization', actor: organizationName, error: null },
+        ],
+      })
+      const times = log.data.map((entry) => Date.parse(entry.createdAt))
+      expect(times.every((time) => Number.isFinite(time))).toBe(true)
+      expect([...times].sort((a, b) => b - a)).toEqual(times)
+    }, 60_000)
+
+    it('a start that finds the integration running adds nothing to the log, from either API', async () => {
+      for (const [step, client, path] of [
+        ['organization start', owner.api, `/integrations/${owner.integrationId}/start`],
+        ['admin start', admin, `/admin/integrations/${owner.integrationId}/start`],
+      ] as Array<[string, ApiClient, string]>) {
+        const response = await client.post(path)
+        expect({ step, status: response.status, body: response.body }).toEqual({
+          step,
+          status: 201,
+          body: { ok: 'Integration is already running' },
+        })
+      }
+      expect((await readLog()).total).toBe(3)
+    })
+
+    /* A restart stops the integration and starts it again, but it is one action by one person: one entry. */
+    it('a restart is one entry, not a stop and a start', async () => {
+      const response = await admin.post(`/admin/integrations/${owner.integrationId}/restart`)
+      expect({ status: response.status, body: response.body }).toEqual({
+        status: 201,
+        body: { ok: 'Integration restarted' },
+      })
+
+      const log = await readLog()
+      expect({ total: log.total, newest: summary(log.data[0]) }).toEqual({
+        total: 4,
+        newest: { action: 'restart', actorType: 'admin', actor: 'Admin', error: null },
+      })
+    }, 60_000)
+
+    /* Deleting a provider configuration soft-deletes its integrations without going through the integration's own
+     * delete, so it records them on its own. The integration is stopped first: that delete does not stop it. */
+    it("deleting the organization's provider configuration records the integration's delete, and the log outlives it", async () => {
+      const stopped = await owner.api.post(`/integrations/${owner.integrationId}/stop`)
+      expect({ status: stopped.status, body: stopped.body }).toEqual({ status: 201, body: { ok: 'Integration stopped' } })
+      const deleted = await owner.api.delete(`/providers/idexx/configurations/${owner.providerConfigurationId}`)
+      expect(deleted.status).toBe(204)
+      expect((await owner.api.get(`/integrations/${owner.integrationId}`)).status).toBe(404)
+
+      const log = await readLog()
+      expect({
+        total: log.total,
+        newest: log.data.slice(0, 2).map(summary),
+      }).toEqual({
+        total: 6,
+        newest: [
+          { action: 'delete', actorType: 'organization', actor: organizationName, error: null },
+          { action: 'stop', actorType: 'organization', actor: organizationName, error: null },
+        ],
+      })
+    })
+
+    /* The read's paging, through the query string and MySQL: a later page holds the entries after the first, and
+     * an id with no integration is refused. */
+    it('reads the log a page at a time, and answers 404 for an integration that does not exist', async () => {
+      const all = await readLog()
+      const second = await readLog({ page: 2, limit: 2 })
+      expect({ total: second.total, page: second.page, limit: second.limit, ids: second.data.map((entry) => entry.id) })
+        .toEqual({ total: 6, page: 2, limit: 2, ids: all.data.slice(2, 4).map((entry) => entry.id) })
+
+      const missing = await admin.get(`/admin/integrations/${randomUUID()}/log`)
+      expect({ status: missing.status, message: missing.body?.message }).toEqual({
+        status: 404,
+        message: 'The integration was not found',
+      })
+    })
   })
 })
