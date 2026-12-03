@@ -1996,8 +1996,10 @@ describe('the loop outlives its broker, Redis and engine going away (service con
    *
    * An answered lookup after the restart shows one replica back on the broker, not both, and a pair
    * sent before the other is back goes to one replica alone: both answered, and not split by the
-   * hold. Such a pair is sent once more, by when the other replica is back (mqtt.js reconnects
-   * every second). A lost reply, what #367 fixed, is a 504, and a pair with one is never sent again. */
+   * hold. Such a pair is sent once more, two seconds later, by when the other replica is back:
+   * mqtt.js reconnects every second, and if the late replica was the paused one, it reconnects only
+   * once it runs again. A lost reply, what #367 fixed, is a 504, and a pair with one is never sent
+   * again. */
   it('a broker restart leaves the device and order round trips answering, at worst after one timeout (dmi-api#367)', async () => {
     const faults = serviceFaults()
     const lookup = async (): Promise<{ status: number, ms: number }> => {
@@ -2037,7 +2039,10 @@ describe('the loop outlives its broker, Redis and engine going away (service con
     const after = [await lookup()]
     if (after[0].status !== 200) after.push(await lookup())
     const pairsAfter = [await overlapping()]
-    if (!split(pairsAfter[0]) && pairsAfter[0].every(({ status }) => status === 200)) pairsAfter.push(await overlapping())
+    if (!split(pairsAfter[0]) && pairsAfter[0].every(({ status }) => status === 200)) {
+      await sleep(2_000)
+      pairsAfter.push(await overlapping())
+    }
     const overlappingAfter = pairsAfter[pairsAfter.length - 1]
     console.log(`[idexx-scenario] broker restart -> during ${JSON.stringify(duringOutage)}, after ${JSON.stringify(after)}, overlapping after ${JSON.stringify(pairsAfter)}`)
     await placeOrder()
