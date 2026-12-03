@@ -847,8 +847,8 @@ its start that nothing is armed, and after each test, that the test left nothing
 - `if (faults.intercept('<key>', req, res)) return` as the first line of each route's handler;
 - the control routes above calling `faults.arm`, `faults.list`, `faults.disarm` and `faults.reset`;
   and `faults.nextArmingId()` for any switch of the mock's own that is disarmed by id the same way
-  (the antech-v6 mock's status scenarios and its token revocation), so that no two armings in a mock
-  share an id.
+  (the status scenarios of the antech-v6 and idexx mocks, and antech-v6's token revocation), so that
+  no two armings in a mock share an id.
 
 `intercept` answers true only for a reset, which has taken the request. For a hold or a stall the
 handler answers as it always does, and the module sends that answer late or in part. A key is wired

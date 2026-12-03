@@ -19,7 +19,9 @@
  * results and orders polls by the Basic username they carried, `POST /__control__/scenarios`
  * injects a canned answer, holds one results answer, or arms a transport fault (see
  * handleControlScenario), `GET /__control__/scenarios` lists everything armed,
- * `DELETE /__control__/scenarios/:key` disarms a key, and `POST /__control__/reset` clears all of it.
+ * `DELETE /__control__/scenarios/:key[?id=]` disarms a key (with an id, only the arming it names: a
+ * status scenario and a fault each answer with theirs), and `POST /__control__/reset` clears all of
+ * it.
  *
  * Transport faults (hold, reset, stall) come from the module the mocks share, `src/mock-faults`, and
  * are armed on the keys in FAULT_KEYS.
@@ -931,7 +933,10 @@ async function handleControlScenario (req, res) {
    * { "key": "createOrder", "fault": "hold" | "reset" | "stall", "times": 1, ... } (the options are
    * src/mock-faults'). It sits beside any status scenario on the same key: a held createOrder
    * answers late with whatever the route, or its scenario, answers. Arming a key again replaces
-   * what was armed on it. */
+   * what was armed on it.
+   *
+   * A status scenario answers with its `id`, as a fault does, from the same counter
+   * (src/mock-faults' nextArmingId), for a disarm that names it. */
   const body = await readBody(req)
   if (typeof body.key !== 'string') {
     sendJson(res, 400, { message: 'scenario requires a string "key"' })
@@ -955,40 +960,46 @@ async function handleControlScenario (req, res) {
       sendJson(res, 400, { message: 'the resultsLatestDelay scenario requires a positive number "delayMs"' })
       return
     }
-    state.scenarios[body.key] = { delayMs: body.delayMs, once: body.once === true, hits: 0 }
+    state.scenarios[body.key] = { id: faults.nextArmingId(), delayMs: body.delayMs, once: body.once === true, hits: 0 }
   } else {
-    state.scenarios[body.key] = { status: body.status || 500, body: body.body, once: body.once === true, hits: 0 }
+    state.scenarios[body.key] = { id: faults.nextArmingId(), status: body.status || 500, body: body.body, once: body.once === true, hits: 0 }
   }
-  sendJson(res, 200, { ok: true, scenarios: Object.keys(state.scenarios) })
+  sendJson(res, 200, { ok: true, key: body.key, scenario: publicScenario(state.scenarios[body.key]), scenarios: Object.keys(state.scenarios) })
 }
 
-/* Everything armed in the mock, per key: the status scenarios (`status` or `delayMs`, `once`, `hits`;
- * a `once` scenario listed here has not been reached yet) and the transport faults (src/mock-faults:
- * `id`, `fault`, its options, `times`, `hits`, `remaining`, `open`, and what became of each request
- * it took). A fault stays listed once spent, with what it took, until it is disarmed. */
+/* A status scenario as the control plane shows it: everything but the body it answers with. */
+function publicScenario ({ body, ...scenario }) {
+  return scenario
+}
+
+/* Everything armed in the mock, per key: the status scenarios (`id`, `status` or `delayMs`, `once`,
+ * `hits`; a `once` scenario listed here has not been reached yet) and the transport faults
+ * (src/mock-faults: `id`, `fault`, its options, `times`, `hits`, `remaining`, `open`, and what became
+ * of each request it took). A fault stays listed once spent, with what it took, until it is
+ * disarmed. */
 function handleControlListScenarios (req, res) {
   sendJson(res, 200, {
-    scenarios: Object.fromEntries(
-      Object.entries(state.scenarios).map(([key, { body, ...scenario }]) => [key, scenario]),
-    ),
+    scenarios: Object.fromEntries(Object.entries(state.scenarios).map(([key, scenario]) => [key, publicScenario(scenario)])),
     faults: faults.list(),
   })
 }
 
 /* Disarm a key: its status scenario and its transport fault, with every connection the fault still
- * holds or stalls. `?id=<n>` disarms the fault only while it is that arming (src/mock-faults), so a
- * late cleanup cannot disarm a later test's fault. 200 either way; the answer carries what was
- * disarmed, the fault with its final hits, or null for each. */
+ * holds or stalls. `?id=<n>` disarms only whichever of the two is that arming, while it is (the ids
+ * come from one counter, so it is at most one of them), so a late cleanup cannot disarm a later
+ * test's scenario or fault on the key. An id that is not a number names no arming. 200 either way;
+ * the answer carries what was disarmed, the scenario and the fault with its final hits, or null for
+ * each. */
 function handleControlClearScenario (req, res, params, query) {
-  const id = query.get('id')
-  const scenario = id == null ? state.scenarios[params.key] ?? null : null
+  const raw = query.get('id')
+  const id = raw == null ? undefined : Number(raw)
+  const armed = Object.prototype.hasOwnProperty.call(state.scenarios, params.key) ? state.scenarios[params.key] : null
+  const scenario = armed != null && (id === undefined || armed.id === id) ? armed : null
   if (scenario != null) delete state.scenarios[params.key]
-  const fault = faults.disarm(params.key, id == null ? undefined : Number(id))
-  if (scenario != null) log(`control: scenario '${params.key}' cleared`)
-  sendJson(res, 200, {
-    scenario: scenario == null ? null : (({ body, ...rest }) => rest)(scenario),
-    fault,
-  })
+  const fault = faults.disarm(params.key, id)
+  if (scenario != null) log(`control: scenario '${params.key}' (id ${scenario.id}) cleared`)
+  else if (armed != null) log(`control: scenario '${params.key}' (id ${armed.id}) left armed by a disarm naming id ${raw}`)
+  sendJson(res, 200, { scenario: scenario == null ? null : publicScenario(scenario), fault })
 }
 
 function handleControlReset (req, res) {
