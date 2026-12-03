@@ -1999,11 +1999,11 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       console.log(
         `[antech-v6-scenario] cancel response -> HTTP ${response.status}: ${response.text.slice(0, 300)}`,
       )
-      expect({ status: response.status, errors: response.body.errors }).toEqual({
+      expect({ status: response.status, errors: response.body?.errors }).toEqual({
         status: 409,
         errors: [CANCELLATION_NOT_SUPPORTED],
       })
-      expect(response.body.message).toContain('antech-v6')
+      expect(response.body?.message).toContain('antech-v6')
 
       const order = await org.api.get(`/orders/${id}`)
       expect(order.body.status).toBe('SUBMITTED')
@@ -2018,11 +2018,11 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       console.log(
         `[antech-v6-scenario] test cancel response -> HTTP ${response.status}: ${response.text.slice(0, 300)}`,
       )
-      expect({ status: response.status, errors: response.body.errors }).toEqual({
+      expect({ status: response.status, errors: response.body?.errors }).toEqual({
         status: 409,
         errors: [CANCELLATION_NOT_SUPPORTED],
       })
-      expect(response.body.message).toContain('antech-v6')
+      expect(response.body?.message).toContain('antech-v6')
 
       /* What the test list can catch, today: nothing. When the provider cancels, dmi-api saves the
        * order with the cancelled code appended, and for a code the order already has that writes
