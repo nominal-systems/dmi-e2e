@@ -16,7 +16,10 @@
  *   hold   { delayMs }               The route's handler runs on arrival, so its answer and whatever
  *                                    else it does (an order created, a scenario consumed) are fixed
  *                                    then. The answer is sent `delayMs` later. A client that gives up
- *                                    first gets nothing more.
+ *                                    first gets nothing more. A handler that reads the request's
+ *                                    body answers once the body is in: if that is after `delayMs`,
+ *                                    the answer goes out as soon as it is ready, and the request is
+ *                                    held, as open as any other, until then.
  *   reset  { close }                 The route never runs. Once the request has arrived whole, the
  *                                    connection is closed with no response. `close: 'rst'` (the
  *                                    default) aborts it with a TCP RST (`socket.resetAndDestroy()`);
@@ -38,7 +41,8 @@
  * fault still holds or stalls (a FIN; the client sees its request fail, never a late answer), and
  * every hold and every stall has its own end: `delayMs`, and `capMs`, each at most 10 minutes. A held
  * answer is destroyed, not released early, on purpose: a test that failed midway must not have its
- * answer arrive in the next one.
+ * answer arrive in the next one. A request whose body never finishes arriving is ended by Node's
+ * server, as any request is, after its `requestTimeout` (300 s by default, with a 408).
  *
  * What a fault records, per request it took, in arrival order (`requests`): its `outcome` and the
  * milliseconds from its arrival to that outcome (`ms`, null while still open).
@@ -274,8 +278,18 @@ function createFaults (options) {
         log(`fault on '${key}': ${fault.fault} ended, ${outcome}`)
       },
     }
+    /* A hold's answer goes out once `delayMs` has passed (`due`) and the handler has answered,
+     * whichever comes last. */
+    let due = false
+    const release = () => {
+      if (!end('answered')) return
+      for (const [name, args] of recorder.calls) recorder.originals[name].apply(res, args)
+      log(`fault on '${key}': held answer sent after ${request.ms} ms`)
+    }
     const recorder = fault.fault === 'hold'
-      ? capture(res, () => undefined)
+      ? capture(res, () => {
+        if (due) release()
+      })
       /* A stall: once the handler has answered, its head and the first bytes of its body go out,
        * and nothing after them. */
       : capture(res, () => {
@@ -297,9 +311,9 @@ function createFaults (options) {
 
     if (fault.fault === 'hold') {
       timer = setTimeout(() => {
-        if (!end('answered')) return
-        for (const [name, args] of recorder.calls) recorder.originals[name].apply(res, args)
-        log(`fault on '${key}': held answer sent after ${fault.delayMs} ms`)
+        due = true
+        if (recorder.ended) release()
+        else log(`fault on '${key}': ${fault.delayMs} ms passed before the handler answered; its answer goes out when it does`)
       }, fault.delayMs)
       log(`fault on '${key}': holding the answer for ${fault.delayMs} ms`)
     }
