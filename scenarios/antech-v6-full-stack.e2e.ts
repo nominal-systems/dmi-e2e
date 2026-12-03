@@ -1685,9 +1685,9 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       /* A partial result moves the ORDER too — `setOrderStatusFromResult` acts on a PARTIAL result
        * status, and dmi-api accepts PARTIAL from SUBMITTED. This is the results channel's: the order
        * was acknowledged at `Submitted` before the result was seeded, and the mock does not re-offer
-       * an acknowledged order when its status changes, so the orders channel never saw `Partial`. */
-      const order = await org.api.get(`/orders/${partialOrderId}`)
-      expect(order.body.status).toBe('PARTIAL')
+       * an acknowledged order when its status changes, so the orders channel never saw `Partial`.
+       * Waited for, not read once: a PARTIAL report does not mean the order is saved yet (src/poll.ts). */
+      await waitForOrderStatus(org.api, partialOrderId, 'PARTIAL')
 
       const observations = await observationsFor(partialOrderId)
       expect(observations.map((observation) => observation.code)).toEqual(['BUN', 'CREA'])
