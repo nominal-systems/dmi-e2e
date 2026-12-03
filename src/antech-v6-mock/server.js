@@ -11,7 +11,7 @@
  * has shown (load-bearing detail 8), so the order -> result -> report loop is deterministic and
  * CI-safe.
  *
- * Error scenarios are armed per operation (`placeOrder`, `getStatus`, … — see `freshState`) with
+ * Error scenarios are armed per operation (`placeOrder`, `getStatus`, … — SCENARIO_KEYS only) with
  * `POST /__control__/scenarios`: `{key, status, body, once}` for a body the test spells out, or
  * `{key, envelope, once}` for one of the mock's own error envelopes by name (`ENVELOPES`:
  * `trfUnavailable`, `unknownPath`), sent by the same builder the mock uses where that envelope was
@@ -262,6 +262,11 @@ function log (message) {
  * disarms every fault and destroys the connections they hold. */
 const FAULT_KEYS = ['getStatus', 'placeOrder']
 const faults = createFaults({ keys: FAULT_KEYS, log })
+
+/* The keys a status scenario can be armed on, each the operation whose handler takes it
+ * (takeScenario). Anything else is refused: a scenario on a key no route takes would never fire,
+ * and the test that armed it would believe it staged. */
+const SCENARIO_KEYS = ['login', 'getStatus', 'getAllResults', 'ackStatus', 'testGuide', 'trf', 'placePreOrder', 'placeOrder']
 
 /* A W3C `traceparent`-shaped id, as the validation-error envelope carries. Synthetic and random. */
 function traceId () {
@@ -578,8 +583,7 @@ function freshState () {
      * ackCount }. The GetAllResults feed. */
     results: new Map(),
     /* Error/edge injection: { [key]: { status, body, envelope, once } }, `envelope` naming one of
-     * `ENVELOPES` (and then no `body`). Keys are logical operation names — 'login', 'getStatus',
-     * 'getAllResults', 'ackStatus', 'testGuide', 'placeOrder', 'placePreOrder', 'trf'. */
+     * `ENVELOPES` (and then no `body`). Keys are logical operation names, SCENARIO_KEYS. */
     scenarios: {},
     /* Per-endpoint call counts, so a scenario can assert on what the integration DID (a TRF that
      * was never fetched, a test guide that was), not only on what it ended up with. */
@@ -2126,6 +2130,10 @@ async function handleControlScenario (req, res) {
       return
     }
     sendJson(res, 200, { ok: true, key: body.key, fault: armed.fault })
+    return
+  }
+  if (!SCENARIO_KEYS.includes(body.key)) {
+    sendJson(res, 400, { message: `unknown scenario key '${body.key}': this mock's scenario keys are ${SCENARIO_KEYS.join(', ')}` })
     return
   }
   let scenario
