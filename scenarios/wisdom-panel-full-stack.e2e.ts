@@ -713,8 +713,9 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
     })
 
     it('the mock starts the run with nothing armed: every bearer accepted, no token revocation', async () => {
-      /* Both switches are listed until they are disarmed, so a run that inherited one from a warm
-       * rerun, or a mock that came up armed, is named here before any test can be confused by it. */
+      /* Both switches are listed until they are disarmed. Read after beforeAll's reset, so what this
+       * names is a switch the reset left armed, which on a warm rerun would carry the last run's
+       * leftovers into this one, before any test can be confused by it. */
       const log = await mockCalls()
       expect({ acceptBearers: log.acceptBearers, revocation: log.revocation }).toEqual({ acceptBearers: true, revocation: null })
     })
@@ -2656,9 +2657,9 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
         expect(newStatus).toBe(200)
         /* The activation fails either way; what the provider said is one of two sentences. Today
          * nothing logs in again, and it is the sentence production logged for every activation of
-         * the outage. An integration that logs in again on a 401 and retries, as #53 may have it do,
-         * gets past the revocation, and the kit, which the mock does not hold, is refused for
-         * itself: a sentence only a token issued after the revocation reaches. */
+         * the outage. An integration that logs in again on a 401 and retries, one of the fixes the
+         * issue discusses, gets past the revocation, and the kit, which the mock does not hold, is
+         * refused for itself: a sentence only a token issued after the revocation reaches. */
         expect(activation).toEqual({
           ok: false,
           status: activation.status,
@@ -2707,7 +2708,9 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
          * 401 reaches the poll as a 500. A fix that reacts to a 401 therefore needs a dmi-engine-common
          * release carrying nominal-systems/dmi-engine-common#33 as well. Tracked in
          * nominal-systems/dmi-engine-wisdom-panel-integration#53, which discusses the fix (a shorter
-         * cache, a new login on a 401, or both); this test asserts the outcome, not either fix.
+         * cache, a new login on a 401, or both). This test gives the integration seconds to recover,
+         * not hours, so only a new login on a 401 flips it: a shorter cache alone (the issue suggests 3
+         * or 6 hours) does not expire inside the test, and leaves it failing.
          *
          * The mock refuses the tokens issued before the revocation and accepts every later one, so a
          * new login would recover the loop within a poll. The test before this one is its positive

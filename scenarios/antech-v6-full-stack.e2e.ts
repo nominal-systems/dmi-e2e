@@ -866,9 +866,9 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
     })
 
     it('the mock starts the run with nothing armed: no error scenario, no transport fault, no token revocation', async () => {
-      /* Every switch a test arms is listed until it is disarmed, so a run that inherited one from a
-       * warm rerun, or a mock that came up armed, is named here before any test can be confused by
-       * it. */
+      /* Every switch a test arms is listed until it is disarmed. Read after beforeAll's reset, so what
+       * this names is a switch the reset left armed, which on a warm rerun would carry the last run's
+       * leftovers into this one, before any test can be confused by it. */
       expect(await armedAtMock()).toEqual({ scenarios: {}, faults: {}, revocation: null })
     })
 
