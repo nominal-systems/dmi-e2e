@@ -1047,6 +1047,38 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
       }
     }, engineTimeoutMs + 10_000)
 
+    /* The same promise for POST /__control__/reset, which a run's setup sends: it ends what any fault
+     * still holds, there and then, and disarms everything. The device list is held as above, and the
+     * mock reset once it holds it. The reset also clears the mock's orders, results and ledger, which
+     * no later test reads across it: each places its own order and reads the mock by that order's
+     * requisition id, and the results test below waits on its own batch. */
+    it('resetting the mock ends a held call at once, and leaves nothing armed', async () => {
+      const armed = expectOk<{ fault: Fault }>(
+        await mock.post('/__control__/scenarios', { key: 'ivlsDevices', fault: 'hold', delayMs: 120_000 }),
+        'hold the device list at the mock',
+      )
+      try {
+        const pending = org.api.get(`/providers/idexx/devices?integrationId=${org.integrationId}`)
+        await pollUntil(armedAtMock, (now) => now.faults.ivlsDevices?.open === 1, engineTimeoutMs, 200)
+
+        expectOk(await mock.post('/__control__/reset'), 'reset the mock')
+        const afterReset = await armedAtMock()
+        const response = await pending
+        console.log(`[idexx-scenario] held device list, mock reset -> HTTP ${response.status}: ${response.text.slice(0, 300)}`)
+
+        expect(afterReset).toEqual({ scenarios: {}, faults: {} })
+        /* Closed by the reset, with a FIN, long before dmi-api's own timeout: a hold the reset left
+         * running would have been dmi-api's 504 instead. */
+        expect({ status: response.status, message: response.body?.message }).toEqual({
+          status: 502,
+          message: 'The provider idexx failed to list devices with status 502: A request to idexx failed without a response (ECONNRESET: socket hang up): GET /api/v1/ivls/devices.',
+        })
+      } finally {
+        /* A no-op once the reset has run; it disarms the hold if the test failed before it. */
+        await mock.delete(`/__control__/scenarios/ivlsDevices?id=${armed.fault.id}`)
+      }
+    }, engineTimeoutMs + 10_000)
+
     /* The positive twin of the manifest test below: an order placed without autoSubmitOrder is
      * created, waiting for input, and dmi-api stores the PDF its create answer points at — the
      * bytes the mock served, fetched once, before any confirm. */
