@@ -2562,9 +2562,10 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
          * detail 5) refuses the tokens issued before it and accepts every later one, as Wisdom did on
          * 2026-11-23. Shown here: the worker's polls are refused on both feeds; the token this
          * scenario minted at setup is refused in the vendor's JSON:API 401 while one minted now is
-         * accepted; an activation through dmi-api is refused with the sentence production logged for
-         * every activation of that outage (nominal-systems/dmi-engine-wisdom-panel-integration#53);
-         * and once the revocation is disarmed the polls are answered again. */
+         * accepted; an activation through dmi-api is refused at the provider, today with the sentence
+         * production logged for every activation of that outage
+         * (nominal-systems/dmi-engine-wisdom-panel-integration#53); and once the revocation is
+         * disarmed the polls are answered again. */
         /* Both engine processes hold a token the revocation will refuse, as they do after any
          * earlier test: the api process once it has read the service list, the worker once it has
          * answered a poll of each feed. Done here so that the test does not depend on the ones
@@ -2649,15 +2650,20 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
           body: { errors: [{ title: 'Permission Denied', detail: 'The access token is invalid', code: 401, status: '401' }] },
         })
         expect(newStatus).toBe(200)
+        /* The activation fails either way; what the provider said is one of two sentences. Today
+         * nothing logs in again, and it is the sentence production logged for every activation of
+         * the outage. An integration that logs in again on a 401 and retries, as #53 may have it do,
+         * gets past the revocation, and the kit, which the mock does not hold, is refused for
+         * itself: a sentence only a token issued after the revocation reaches. */
         expect(activation).toEqual({
           ok: false,
           status: activation.status,
-          errors: [
-            'Failed to create pet',
-            `Failed to POST ${env.wisdomPanel.baseUrl}/api/voyager/pet`,
-            'WIS_VOY__001: You do not have permission to access these records. Must have a valid token.',
-          ],
+          errors: ['Failed to create pet', `Failed to POST ${env.wisdomPanel.baseUrl}/api/voyager/pet`, expect.any(String)],
         })
+        expect([
+          'WIS_VOY__001: You do not have permission to access these records. Must have a valid token.',
+          `WIS_VOY__105: Failed: Kit ${KIT_NOT_HELD} could not be found.`,
+        ]).toContain((activation.errors as string[])[2])
         /* Refused once at activation; and the one login in the window is this test's own, though a
          * fixed integration would add its own, so only the floor is pinned. */
         expect({ activationRefused: revocation?.refused.createPet, loggedIn: (revocation?.logins ?? 0) >= 1 }).toEqual({
