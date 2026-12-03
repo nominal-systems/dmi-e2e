@@ -184,11 +184,14 @@ export function dmiApiProcesses (): DmiApiProcess[] {
   }
 }
 
+/* Through a temporary file of this process's own: two processes writing at once must not rename
+ * each other's away. */
 function writeProcesses (processes: DmiApiProcess[]): void {
   const file = processesFile()
+  const temporary = `${file}.${process.pid}.tmp`
   mkdirSync(path.dirname(file), { recursive: true })
-  writeFileSync(`${file}.tmp`, JSON.stringify(processes, null, 2) + '\n')
-  renameSync(`${file}.tmp`, file)
+  writeFileSync(temporary, JSON.stringify(processes, null, 2) + '\n')
+  renameSync(temporary, file)
 }
 
 /* A new run starts a new record. */
