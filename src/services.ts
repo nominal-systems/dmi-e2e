@@ -24,15 +24,14 @@ import { stacks } from './stacks'
  *
  * Nothing stays down. Each fault is entered in a ledger before it is made, and leaves it only once
  * its service answers again; `restoreServices()` undoes every entry (a stopped service is started, a
- * paused one unpaused), then waits until compose reports every container of the project running,
- * and checks each restored service answers. A describe that injects faults calls it from
+ * paused one unpaused), then waits until compose reports every container of the run's services
+ * running, and checks each restored service answers. A describe that injects faults calls it from
  * `afterEach`, so a test that fails or times out midway still hands the next one a whole stack; the
  * test's own `finally` restores the fault it made as soon as it is done with it. A test takes its
  * controls with `serviceFaults()`, and they stop working when that test ends: a test body jest has
  * abandoned on a timeout can neither fault the stack under the next test nor restore that test's
- * faults.
- * `disrupted()` lists what the ledger holds, and `servicesNotRunning()` what compose reports down,
- * whoever brought it down.
+ * faults. `disrupted()` lists what the ledger holds, and `servicesNotRunning()` what compose reports
+ * down, whoever brought it down.
  *
  * Only a stack the harness started. With HARNESS_MANAGE_CONTAINERS=0 the containers are whoever's
  * started them, so stop, pause, restart and flushRedis refuse before they touch anything, naming the
@@ -85,7 +84,7 @@ export function disrupted (): Disruption[] {
  * run's profile does not enable (another loop's, left in the slot by a kept-up or killed run) is not
  * the run's to wait for: compose would never start it again. */
 export async function servicesNotRunning (): Promise<Array<Pick<ComposeContainer, 'name' | 'service' | 'state' | 'exitCode'>>> {
-  const ofTheRun = await runServices()
+  const ofTheRun = await servicesOfTheRun()
   return (await projectContainers())
     .filter((container) => ofTheRun.has(container.service) && container.state !== 'running')
     .map(({ name, service, state, exitCode }) => ({ name, service, state, exitCode }))
@@ -94,7 +93,7 @@ export async function servicesNotRunning (): Promise<Array<Pick<ComposeContainer
 /* The services the run's compose files and profile enable, as compose resolves them: the ones
  * `ps --orphans=false` keeps, a flag Compose before 2.24 does not have. Read once. */
 let enabled: Set<string> | undefined
-async function runServices (): Promise<Set<string>> {
+async function servicesOfTheRun (): Promise<Set<string>> {
   if (enabled == null) {
     const { stdout } = await compose(['config', '--services'])
     enabled = new Set(stdout.split(/\r?\n/).map((line) => line.trim()).filter((line) => line !== ''))
@@ -102,9 +101,9 @@ async function runServices (): Promise<Set<string>> {
   return enabled
 }
 
-/* A scenario's starting line: every container of the project running and nothing in the ledger.
- * Throws naming what is not, so a describe that calls it from beforeAll never runs on a stack a
- * previous test (or run) left broken. */
+/* A scenario's starting line: every container of the run's services running (servicesNotRunning)
+ * and nothing in the ledger. Throws naming what is not, so a describe that calls it from beforeAll
+ * never runs on a stack a previous test (or run) left broken. */
 export async function assertStackWhole (): Promise<void> {
   const down = await servicesNotRunning()
   const held = disrupted()
@@ -341,7 +340,7 @@ export async function restoreService (service: string, options: { replica?: numb
 }
 
 /* Undoes every fault in the ledger, newest first, then waits until compose reports every container
- * of the project running and each restored service answering; returns what it restored. Throws if
+ * of the run's services running and each restored service answering; returns what it restored. Throws if
  * the stack is not whole by then, naming what is still down. Closes the controls handed out by
  * serviceFaults() so far. */
 export async function restoreServices (timeoutMs = 120_000): Promise<Disruption[]> {
@@ -365,8 +364,9 @@ export async function restoreServices (timeoutMs = 120_000): Promise<Disruption[
   return restored
 }
 
-/* Waits, at most `timeoutMs`, until compose reports every container of the project running, and
- * returns what is still not running then (empty when the stack is whole). */
+/* Waits, at most `timeoutMs`, until compose reports every container of the run's services running
+ * (see servicesNotRunning), and returns what is still not running then (empty when the stack is
+ * whole). */
 export async function waitForEveryServiceRunning (timeoutMs: number): Promise<Awaited<ReturnType<typeof servicesNotRunning>>> {
   const deadline = Date.now() + timeoutMs
   let down = await servicesNotRunning()
