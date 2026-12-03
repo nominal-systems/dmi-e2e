@@ -2,7 +2,7 @@ import { execFile, spawn } from 'child_process'
 import * as net from 'net'
 import { promisify } from 'util'
 import { compose, ComposeContainer, projectContainers, waitForHttpOk } from './containers'
-import { DmiApiExit, dmiApiGone, runningDmiApi, signalDmiApi, startDmiApi, stopEveryDmiApi } from './dmi-api'
+import { DmiApiExit, dmiApiGone, runningDmiApi, signalDmiApi, startDmiApi, stopEveryDmiApi, waitForHealth } from './dmi-api'
 import { env, mockBaseUrlFor } from './env'
 import { waitForMysql } from './sql'
 import { stacks } from './stacks'
@@ -271,12 +271,16 @@ export async function stopDmiApi (signal: NodeJS.Signals = 'SIGTERM', test = cur
 
 /* dmi-api stopped by stopDmiApi, started again from the run's build, never rebuilt: once the process
  * it signalled is gone, which a restore that comes early (a test that failed right after the signal)
- * gives 15 s, the length of a shutdown cut by its timeout, before it kills it. Unless the test has
- * started another one itself. */
+ * gives 15 s, the length of a shutdown cut by its timeout, before it kills it. Unless another one of
+ * this run's is up already (the test started one itself, or an earlier restore did and its health
+ * wait gave up while the process lived on): restored then only if that one answers /health. */
 async function startDmiApiAgain (entry: Disruption): Promise<void> {
   if (!(await dmiApiGone(15_000, entry.pid))) await stopEveryDmiApi(entry.pid)
   const running = runningDmiApi()
-  if (running != null && running.pid !== entry.pid) return
+  if (running != null && running.pid !== entry.pid) {
+    await waitForHealth(15_000)
+    return
+  }
   await startDmiApi({ build: false, startedBy: `the restore after "${entry.test}"` })
 }
 
