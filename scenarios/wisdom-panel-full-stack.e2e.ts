@@ -147,8 +147,10 @@ const KIT_BATCH_AFTER = 'WPKIT-P009'
 const KIT_REVOCATION_RESULT = 'WPKIT-P010'
 const KIT_REVOCATION_ORDER = 'WPKIT-P011'
 /* A kit code the mock does not hold, for the activation its revocation refuses: the bearer check
- * comes first, so a revocation that failed to refuse the call would be answered with the unknown
- * kit's WIS_VOY__105 instead, and the assertion would name it. */
+ * comes first, so a revoked token is refused with WIS_VOY__001, and only a token issued after the
+ * revocation gets as far as the unknown kit's WIS_VOY__105. The twin takes either sentence (an
+ * integration that logs in again and retries gets the second); what shows that the revocation
+ * reached the activation is the mock's count of refused createPet calls. */
 const KIT_NOT_HELD = 'WPKIT-NOT-HELD'
 
 /* A hospital the seeded integration is not configured for. The mock holds its kits and its feeds
@@ -2566,14 +2568,14 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
         return feeds === 2 || (feeds === 1 && (now?.logins ?? 0) >= 1)
       }
 
-      it('a revocation refuses the tokens issued before it on both feeds and at activation, accepts a token issued after it, and disarmed the polls resume', async () => {
+      it('a revocation refuses the tokens issued before it on the feeds and at activation, accepts a token issued after it, and disarmed the polls resume', async () => {
         /* The positive twin of the tripwire below, which cannot tell "never recovers" from "the
          * revocation never reached the polls". The mock's revocation (its header, load-bearing
          * detail 5) refuses the tokens issued before it and accepts every later one, as Wisdom did on
-         * 2026-11-23. Shown here: the worker's polls are refused on both feeds; the token this
-         * scenario minted at setup is refused in the vendor's JSON:API 401 while one minted now is
-         * accepted; an activation through dmi-api is refused at the provider, today with the sentence
-         * production logged for every activation of that outage
+         * 2026-11-23. Shown here: the worker's polls are refused (on both feeds today; see
+         * pollsRefused); the token this scenario minted at setup is refused in the vendor's JSON:API
+         * 401 while one minted now is accepted; an activation through dmi-api is refused at the
+         * provider, today with the sentence production logged for every activation of that outage
          * (nominal-systems/dmi-engine-wisdom-panel-integration#53); and once the revocation is
          * disarmed the polls are answered again. */
         /* Both engine processes hold a token the revocation will refuse, as they do after any

@@ -3464,7 +3464,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
         })
       }
 
-      it('a revocation refuses the tokens issued before it and accepts those issued after: both polls are refused, a placement logs in again and goes through, and disarmed the polls resume', async () => {
+      it('a revocation refuses the tokens issued before it and accepts those issued after: the polls are refused, a placement logs in again and goes through, and disarmed the polls resume', async () => {
         await warmPlacementPath('the revocation')
         /* A token of this test's own, issued before the revocation. */
         const oldToken = await mintToken()
