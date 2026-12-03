@@ -20,7 +20,7 @@ import { stacks } from './stacks'
  * them is a container compose lists for this slot's project. Two operations take the containers' ids
  * from that same listing instead: pausing a single replica of a replicated service, which compose has
  * no command for, and starting a stopped service again, whose dry run Compose 5.1.3 cannot answer
- * (see undoOnce).
+ * (see startOrUnpause).
  *
  * Nothing stays down. Each fault is entered in a ledger before it is made, and leaves it only once
  * its service answers again; `restoreServices()` undoes every entry (a stopped service is started, a
@@ -204,6 +204,21 @@ function enter (disruption: Omit<Disruption, 'since' | 'test'>, test: string, op
   return entry
 }
 
+/* The command making an entry's fault, while it runs. A restore that comes meanwhile (afterEach's,
+ * when jest abandoned the test during that command) waits for it first: otherwise it would find the
+ * containers still up, take the entry out, and the stop or pause would land after it, with nothing
+ * left to undo it. */
+const making = new WeakMap<Disruption, Promise<unknown>>()
+
+async function make (entry: Disruption, command: Promise<unknown>): Promise<void> {
+  making.set(entry, command)
+  try {
+    await command
+  } finally {
+    making.delete(entry)
+  }
+}
+
 /* `docker compose stop <service>`: every container of the service, which stays stopped until
  * restored. */
 export async function stopService (service: string, test = currentTest()): Promise<Disruption> {
@@ -213,7 +228,7 @@ export async function stopService (service: string, test = currentTest()): Promi
   const command = ['stop', service]
   const containers = await composeTargets(command)
   const entry = enter({ service, fault: 'stopped', containers }, test, opened)
-  await compose(command)
+  await make(entry, compose(command))
   await waitForStates(service, containers, 'exited', 30_000)
   return entry
 }
@@ -230,11 +245,11 @@ export async function pauseService (service: string, options: { replica?: number
     await knownService(service)
     const command = ['pause', service]
     entry = enter({ service, fault: 'paused', containers: await composeTargets(command) }, test, opened)
-    await compose(command)
+    await make(entry, compose(command))
   } else {
     const container = await replicaOf(service, replica)
     entry = enter({ service, fault: 'paused', replica, containers: [container.name] }, test, opened)
-    await promisify(execFile)('docker', ['pause', container.id])
+    await make(entry, promisify(execFile)('docker', ['pause', container.id]))
   }
   await waitForStates(service, entry.containers, 'paused', 30_000)
   return entry
@@ -295,6 +310,9 @@ async function undo (entry: Disruption): Promise<void> {
 }
 
 async function undoOnce (entry: Disruption): Promise<void> {
+  /* A fault still being made is waited for (see `making`); whether it succeeded or failed, what it
+   * reached is undone below. */
+  await making.get(entry)?.catch(() => undefined)
   if (entry.service === DMI_API) {
     await startDmiApiAgain(entry)
   } else {
@@ -381,7 +399,8 @@ export async function waitForEveryServiceRunning (timeoutMs: number): Promise<Aw
  * afterEach): a body jest abandoned on a timeout keeps running, and must not fault the stack under
  * the test after it, nor undo that test's faults. So `restore` then does nothing (restoreServices()
  * has undone what this test made; what the ledger holds by then is a later test's), and a fault that
- * was under way when restoreServices() ran is refused before it is made. */
+ * was under way when restoreServices() ran is refused before it is made, or, if its command was
+ * already running, waited for and undone by that restore. */
 export interface ServiceFaults {
   stop: (service: string) => Promise<Disruption>
   pause: (service: string, options?: { replica?: number }) => Promise<Disruption>
