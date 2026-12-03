@@ -1775,6 +1775,14 @@ describe('the loop outlives its broker, Redis and engine going away (service con
     return (await org.api.get(`/orders/${orderId}`)).body?.status
   }
 
+  /* A promise the test awaits only later, marked as handled now: one that rejected before the await
+   * would be reported as an unhandled rejection, which jest charges to whichever test is running.
+   * The await still throws the rejection. */
+  function awaitedLater<T> (promise: Promise<T>): Promise<T> {
+    promise.catch(() => undefined)
+    return promise
+  }
+
   beforeAll(async () => {
     /* A run starts with nothing stopped or paused, by this harness or anything else. */
     await assertStackWhole()
@@ -1919,7 +1927,7 @@ describe('the loop outlives its broker, Redis and engine going away (service con
       pass = await runDmiApiScript('ensure-integration-status', [`--integration-id=${org.integrationId}`], {
         timeoutMs: 120_000,
         onLine: (line) => {
-          if (unpausing == null && line.includes(org.integrationId) && /fail|error/i.test(line)) unpausing = faults.restore(ENGINE)
+          if (unpausing == null && line.includes(org.integrationId) && /fail|error/i.test(line)) unpausing = awaitedLater(faults.restore(ENGINE))
         },
       })
     } finally {
@@ -1973,7 +1981,7 @@ describe('the loop outlives its broker, Redis and engine going away (service con
       let answers: Promise<Array<{ status: number, ms: number }>>
       try {
         await faults.pause(ENGINE, { replica: 1 })
-        answers = Promise.all([lookup(), lookup()])
+        answers = awaitedLater(Promise.all([lookup(), lookup()]))
         await sleep(holdMs)
       } finally {
         await faults.restore(ENGINE, { replica: 1 })
@@ -2080,7 +2088,7 @@ describe('the loop outlives its broker, Redis and engine going away (service con
       if (open !== 1) throw new Error('the hold at the mock never took the device lookup')
 
       signalledAt = Date.now()
-      const exiting = faults.stopDmiApi('SIGTERM')
+      const exiting = awaitedLater(faults.stopDmiApi('SIGTERM'))
       let settled = false
       void inFlight.then(() => { settled = true })
       /* A second after the delay, whether dmi-api still takes new connections, and whether the held
