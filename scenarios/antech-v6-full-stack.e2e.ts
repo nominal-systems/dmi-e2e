@@ -3246,11 +3246,14 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
         atTheTimeout: (held.ms ?? 0) >= HTTP_TIMEOUT_MS - 1_000 && (held.ms ?? 0) <= HTTP_TIMEOUT_MS + 1_000,
       }).toEqual({ heldMs: held.ms, atTheTimeout: true })
 
-      /* The held call is the first labOrder status call after the arming, and the one after it, the
-       * retry, came within a second of the integration giving up, and was answered. */
+      /* The held call is the first labOrder status call after the arming, the one the log records
+       * with no answer: a poll that came between reading the log and arming the fault was answered,
+       * and is logged before it. The call after it, the retry, came within a second of the
+       * integration giving up, and was answered. */
       const statusCalls = await loggedCalls('getStatusLabOrder', since)
-      const [heldCall, next] = statusCalls
-      expect({ held: heldCall?.status ?? null, next: next?.status ?? null }).toEqual({ held: null, next: 200 })
+      const heldAt = statusCalls.findIndex((call) => call.status === null)
+      const [heldCall, next] = heldAt < 0 ? [] : statusCalls.slice(heldAt)
+      expect({ held: heldCall != null, next: next?.status ?? null }).toEqual({ held: true, next: 200 })
       const gaveUpAt = Date.parse(heldCall.at) + (held.ms ?? 0)
       const askedAgainMs = Date.parse(next.at) - gaveUpAt
       console.log(`[antech-v6-scenario] held status poll given up on after ${held.ms} ms, asked again ${askedAgainMs} ms later`)
