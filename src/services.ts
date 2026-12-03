@@ -513,32 +513,57 @@ async function waitForServiceReady (service: string, timeoutMs = 60_000): Promis
  * container ids compose lists for the service): `codes` collects each exit code as it happens. A
  * container under a restart policy is up again before its state could be read, and the daemon keeps
  * too few past events (a few hundred, for every container on the machine) to be asked afterwards.
- * `stop()` ends the watch; restoreServices() ends any a test left running. */
+ * `stop()` ends the watch; restoreServices() ends any a test left running. If the stream ends before
+ * that (`docker events` refused, or could not be run), `failure` says why, and it is logged. */
 export interface ExitWatch {
   codes: number[]
+  failure?: string
   stop: () => void
 }
 
 const watches = new Set<ExitWatch>()
 
+/* How far the Docker daemon's clock is ahead of this host's, in ms. Docker stamps events and log
+ * lines by its own clock, which on Docker Desktop is a VM's and on a remote daemon another machine's,
+ * so a time taken here is moved by this before Docker is asked for anything since then. */
+async function daemonClockAheadMs (): Promise<number> {
+  const before = Date.now()
+  const { stdout } = await promisify(execFile)('docker', ['info', '--format', '{{json .SystemTime}}'])
+  const daemon = Date.parse(JSON.parse(stdout))
+  if (Number.isNaN(daemon)) throw new Error(`docker info gave no system time: ${stdout.trim()}`)
+  return daemon - (before + Date.now()) / 2
+}
+
 export async function watchExits (service: string): Promise<ExitWatch> {
   const containers = await knownService(service)
+  /* From a second ago by the daemon's clock, so that the moment the stream takes to open is covered
+   * by the daemon's own record. */
+  const since = Date.now() + await daemonClockAheadMs() - 1_000
   const child = spawn('docker', [
     'events',
-    /* From a second ago, so that the moment the stream takes to open is covered by the daemon's own
-     * record. */
-    '--since', ((Date.now() - 1_000) / 1000).toFixed(3),
+    '--since', (since / 1000).toFixed(3),
     ...containers.flatMap((container) => ['--filter', `container=${container.id}`]),
     '--filter', 'event=die',
     '--format', '{{.Actor.Attributes.exitCode}}',
-  ], { stdio: ['ignore', 'pipe', 'ignore'] })
+  ], { stdio: ['ignore', 'pipe', 'pipe'] })
+  let stopped = false
   const watch: ExitWatch = {
     codes: [],
     stop: () => {
+      stopped = true
       watches.delete(watch)
       child.kill()
     },
   }
+  let stderr = ''
+  const fail = (why: string): void => {
+    if (stopped || watch.failure != null) return
+    watch.failure = why
+    console.error(`[services] the exit watch on ${service} ended before it was stopped: ${why}`)
+  }
+  child.stderr?.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-2_000) })
+  child.on('error', (error) => fail(`docker events could not be run: ${error.message}`))
+  child.on('close', (code, signal) => fail(`docker events exited (${code ?? signal})${stderr.trim() === '' ? '' : `: ${stderr.trim()}`}`))
   let leftover = ''
   child.stdout?.on('data', (chunk: Buffer) => {
     const lines = (leftover + chunk.toString()).split(/\r?\n/)
@@ -549,10 +574,12 @@ export async function watchExits (service: string): Promise<ExitWatch> {
   return watch
 }
 
-/* Everything the service's containers logged since `sinceMs`, without compose's prefixes. */
+/* Everything the service's containers logged since `sinceMs` (this host's clock: moved to the
+ * daemon's, see daemonClockAheadMs), without compose's prefixes. */
 export async function serviceLogs (service: string, sinceMs: number): Promise<string> {
   await knownService(service)
-  const { stdout } = await compose(['logs', '--no-color', '--no-log-prefix', '--since', new Date(sinceMs).toISOString(), service])
+  const since = new Date(sinceMs + await daemonClockAheadMs()).toISOString()
+  const { stdout } = await compose(['logs', '--no-color', '--no-log-prefix', '--since', since, service])
   return stdout
 }
 
