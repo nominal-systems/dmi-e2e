@@ -37,10 +37,18 @@ async function teardown (): Promise<void> {
     globalThis.__HARNESS_APP__ = undefined
   }
   /* And any dmi-api a scenario started again after stopping that one, which this process holds no
-   * handle to: a run must not leave one holding the slot's port, whether its test passed or not. */
+   * handle to: a run must not leave one holding the slot's port, whether its test passed or not. A
+   * failure here does not cut teardown short: the report and the stack's removal still happen, and
+   * it is thrown once they have. */
+  let stopFailure: unknown
   if (env.manageApp) {
-    const stopped = await stopEveryDmiApi()
-    if (stopped.length > 0) log(`stopped dmi-api (pid ${stopped.join(', ')}), started again by a scenario`)
+    try {
+      const stopped = await stopEveryDmiApi()
+      if (stopped.length > 0) log(`stopped dmi-api (pid ${stopped.join(', ')}), started again by a scenario`)
+    } catch (error) {
+      stopFailure = error
+      console.error(`[harness] stopping dmi-api failed: ${(error as Error).message}`)
+    }
   }
 
   /* The reporters have already written reports/<suite>/ (jest runs onRunComplete before
@@ -59,11 +67,10 @@ async function teardown (): Promise<void> {
 
   if (env.keepUp) {
     log('HARNESS_KEEP_UP=1 — leaving containers running')
-    return
-  }
-
-  if (env.manageContainers) {
+  } else if (env.manageContainers) {
     log('removing dependency containers and volumes')
     await composeDown(true)
   }
+
+  if (stopFailure != null) throw stopFailure
 }

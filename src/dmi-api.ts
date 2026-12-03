@@ -1,4 +1,4 @@
-import { ChildProcess, spawn } from 'child_process'
+import { ChildProcess, execFileSync, spawn } from 'child_process'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import * as net from 'net'
 import * as path from 'path'
@@ -205,27 +205,59 @@ function track (app: ChildProcess, startedBy: string): void {
   })
 }
 
-/* Whether `pid` is still the dmi-api this run started: alive, and (where /proc says) still running
- * the checkout's entrypoint, so that a pid the system has since given to another process is never
- * signalled. */
+/* Whether `pid` is still the dmi-api this run started: alive, ours to signal, and (where the system
+ * says) still running the checkout's entrypoint, so that a pid the system has since given to another
+ * process is never signalled. */
 function isOurDmiApi (pid: number): boolean {
   try {
     process.kill(pid, 0)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EPERM') return false
-  }
-  if (!existsSync('/proc/self/cmdline')) return true
-  try {
-    return readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes(path.join(env.dmiApiDir, 'dist', 'main.js'))
   } catch {
+    /* ESRCH: gone. EPERM: another user's process, so not one this run started. */
     return false
   }
+  return commandLine(pid)?.includes(path.join(env.dmiApiDir, 'dist', 'main.js')) ?? true
+}
+
+/* The command line `pid` runs: from /proc on Linux, from `ps` on other POSIX systems (macOS; `-ww`, so
+ * that it is never cut to a terminal's width); '' when it cannot be read. Undefined on Windows, which
+ * has no cheap way to ask, so there a live pid is all that is known. */
+function commandLine (pid: number): string | undefined {
+  if (existsSync('/proc/self/cmdline')) {
+    try {
+      return readFileSync(`/proc/${pid}/cmdline`, 'utf8')
+    } catch {
+      return ''
+    }
+  }
+  if (isWindows) return undefined
+  try {
+    return execFileSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+  } catch {
+    return ''
+  }
+}
+
+/* process.kill for a pid checked a moment ago: one that has exited since (ESRCH) or now belongs to
+ * another user (EPERM) leaves nothing of ours to signal. */
+function signalIfOurs (pid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(pid, signal)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code !== 'ESRCH' && code !== 'EPERM') throw error
+  }
+}
+
+/* The ledger's entries (or, given `pid`, that one's) whose exit is not recorded and whose process is
+ * still there. One whose exit is recorded is gone, whatever now runs under its pid. */
+function aliveDmiApis (pid?: number): DmiApiProcess[] {
+  return dmiApiProcesses().filter((entry) => entry.exit == null && (pid == null || entry.pid === pid) && isOurDmiApi(entry.pid))
 }
 
 /* The dmi-api this run has running: the newest one started whose exit is not recorded and whose
  * process is still there. */
 export function runningDmiApi (): DmiApiProcess | undefined {
-  return dmiApiProcesses().filter((entry) => entry.exit == null && isOurDmiApi(entry.pid)).pop()
+  return aliveDmiApis().pop()
 }
 
 export interface DmiApiExit {
@@ -266,7 +298,7 @@ export async function signalDmiApi (signal: NodeJS.Signals = 'SIGTERM', timeoutM
     }
     await new Promise((resolve) => setTimeout(resolve, 100))
   }
-  process.kill(running.pid, 'SIGKILL')
+  signalIfOurs(running.pid, 'SIGKILL')
   throw new Error(`dmi-api (pid ${running.pid}) had not exited ${timeoutMs} ms after ${signal}; killed`)
 }
 
@@ -274,7 +306,7 @@ export async function signalDmiApi (signal: NodeJS.Signals = 'SIGTERM', timeoutM
  * one); answers whether none is. */
 export async function dmiApiGone (timeoutMs: number, pid?: number): Promise<boolean> {
   const deadline = Date.now() + timeoutMs
-  while (dmiApiProcesses().some((entry) => (pid == null || entry.pid === pid) && isOurDmiApi(entry.pid))) {
+  while (aliveDmiApis(pid).length > 0) {
     if (Date.now() >= deadline) return false
     await new Promise((resolve) => setTimeout(resolve, 200))
   }
@@ -285,11 +317,11 @@ export async function dmiApiGone (timeoutMs: number, pid?: number): Promise<bool
  * scenario started again — (or, given `pid`, that one) with SIGTERM, then SIGKILL after 15 s. Global
  * teardown's, so that no run leaves a dmi-api holding its slot's port. Returns the pids it stopped. */
 export async function stopEveryDmiApi (pid?: number): Promise<number[]> {
-  const alive = dmiApiProcesses().filter((entry) => (pid == null || entry.pid === pid) && isOurDmiApi(entry.pid))
-  for (const { pid } of alive) process.kill(pid, 'SIGTERM')
+  const alive = aliveDmiApis(pid)
+  for (const { pid } of alive) signalIfOurs(pid, 'SIGTERM')
   const deadline = Date.now() + 15_000
   while (alive.some(({ pid }) => isOurDmiApi(pid)) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 200))
-  for (const { pid } of alive) if (isOurDmiApi(pid)) process.kill(pid, 'SIGKILL')
+  for (const { pid } of alive) if (isOurDmiApi(pid)) signalIfOurs(pid, 'SIGKILL')
   return alive.map(({ pid }) => pid)
 }
 
