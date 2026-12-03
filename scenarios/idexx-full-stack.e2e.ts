@@ -2057,7 +2057,8 @@ describe('the loop outlives its broker, Redis and engine going away (service con
    * listening and waits for the requests in flight to be answered, and closes its MQTT clients and
    * databases only after them, so a request waiting on the engine still gets the engine's reply. A
    * shutdown still running SHUTDOWN_TIMEOUT_MS (10 s) after the signal exits with code 1. The harness
-   * sets neither variable, so dmi-api runs with both defaults (its src/config/configuration.ts).
+   * sets both to those defaults (`appEnv()`), so a `.env` in the dmi-api checkout cannot change them;
+   * a value in the harness's own environment wins, and is what this test reads.
    *
    * What this asserts is that the answer arrives during the drain, and that dmi-api exits within the
    * bound dmi-api#399 promises, SHUTDOWN_TIMEOUT_MS after the signal; not whether it exits by the
