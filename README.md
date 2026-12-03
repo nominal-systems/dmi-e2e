@@ -937,10 +937,11 @@ expect(paused.containers).toEqual([`${env.composeProject}-redis-1`])
   dmi-api's npm scripts from the checkout under test with the app's environment, the way an operator
   runs `ensure-integration-status` beside a deployment.
 - **A kept-up stack.** Global setup unpauses any container a killed run left paused (`compose up`
-  refuses a paused container), and does not go on until every container of the project is running.
-  On a Mongo it finds already up, it turns the `failCommand` failpoint off (`src/mongo.ts`), which a
-  run killed between arming it and clearing it leaves armed, and logs one line naming what it
-  found armed.
+  refuses a paused container), and does not go on until every container of the project is running,
+  but for one of a service the run's profile does not enable (another loop's, left in the slot),
+  which compose would not start again and which `servicesNotRunning()` leaves out too. On a Mongo it
+  finds already up, it turns the `failCommand` failpoint off (`src/mongo.ts`), which a run killed
+  between arming it and clearing it leaves armed, and logs one line naming what it found armed.
 
 ### Ports
 

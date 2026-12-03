@@ -80,12 +80,26 @@ export function disrupted (): Disruption[] {
   return [...ledger.values()]
 }
 
-/* Every container of the project that is not running, as compose reports it: stopped, exited,
- * paused, restarting or never started. Empty on a whole stack. */
+/* Every container of the run's services that is not running, as compose reports it: stopped,
+ * exited, paused, restarting or never started. Empty on a whole stack. A container of a service the
+ * run's profile does not enable (another loop's, left in the slot by a kept-up or killed run) is not
+ * the run's to wait for: compose would never start it again. */
 export async function servicesNotRunning (): Promise<Array<Pick<ComposeContainer, 'name' | 'service' | 'state' | 'exitCode'>>> {
+  const ofTheRun = await runServices()
   return (await projectContainers())
-    .filter((container) => container.state !== 'running')
+    .filter((container) => ofTheRun.has(container.service) && container.state !== 'running')
     .map(({ name, service, state, exitCode }) => ({ name, service, state, exitCode }))
+}
+
+/* The services the run's compose files and profile enable, as compose resolves them: the ones
+ * `ps --orphans=false` keeps, a flag Compose before 2.24 does not have. Read once. */
+let enabled: Set<string> | undefined
+async function runServices (): Promise<Set<string>> {
+  if (enabled == null) {
+    const { stdout } = await compose(['config', '--services'])
+    enabled = new Set(stdout.split(/\r?\n/).map((line) => line.trim()).filter((line) => line !== ''))
+  }
+  return enabled
 }
 
 /* A scenario's starting line: every container of the project running and nothing in the ledger.
