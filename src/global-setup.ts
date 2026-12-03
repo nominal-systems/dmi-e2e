@@ -71,8 +71,10 @@ async function setUp (log: (message: string) => void): Promise<void> {
         await closeMongo()
       }
     }
-    /* Nothing stopped, paused or crash-looping: the scenarios that fault a service start by asserting
-     * the stack is whole, and none of them should find it broken by an earlier run. */
+    /* Nothing stopped or paused: the scenarios that fault a service start by asserting the stack is
+     * whole, and none of them should find it broken by an earlier run. A container crash-looping
+     * under a restart policy reads as running while it is up between exits, so this does not catch
+     * one; the scenarios' first round trips through it do. */
     const down = await waitForEveryServiceRunning(env.timeouts.depsReadyMs)
     if (down.length > 0) throw new Error(`containers of ${env.composeProject} are not running: ${JSON.stringify(down)}`)
     log(`running dmi-api migrations from ${env.dmiApiDir}`)
