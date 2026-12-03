@@ -27,7 +27,8 @@
  *                                    "read ECONNRESET". `close: 'fin'` ends it with a plain FIN
  *                                    (`socket.destroy()`); the same client reports ECONNRESET with
  *                                    "socket hang up". Measured on Node 20, GET and POST, with and
- *                                    without keep-alive.
+ *                                    without keep-alive. Until the request has arrived, the reset
+ *                                    holds it open, like a hold.
  *   stall  { bytes, capMs }          The route's handler runs on arrival. Its status line and headers
  *                                    are sent, then the first `bytes` bytes of its body (default 0;
  *                                    never the whole body, whose length the headers still announce),
@@ -38,20 +39,21 @@
  *                                    short.
  *
  * Nothing outlives the test that armed it. disarm(key) and reset() destroy every connection the key's
- * fault still holds or stalls (a FIN; the client sees its request fail, never a late answer), and
- * every hold and every stall has its own end: `delayMs`, and `capMs`, each at most 10 minutes. A held
- * answer is destroyed, not released early, on purpose: a test that failed midway must not have its
- * answer arrive in the next one. A request whose body never finishes arriving is ended by Node's
- * server, as any request is, after its `requestTimeout` (300 s by default, with a 408).
+ * fault still holds, stalls or is about to reset (a FIN; the client sees its request fail, never a
+ * late answer), and every hold and every stall has its own end: `delayMs`, and `capMs`, each at most
+ * 10 minutes. A held answer is destroyed, not released early, on purpose: a test that failed midway
+ * must not have its answer arrive in the next one. A request whose body never finishes arriving is
+ * ended by Node's server, as any request is, after its `requestTimeout` (300 s by default, with a
+ * 408).
  *
  * What a fault records, per request it took, in arrival order (`requests`): its `outcome` and the
  * milliseconds from its arrival to that outcome (`ms`, null while still open).
- *   held, stalled    still open
+ *   held, stalled    still open; `reset` too while `ms` is null (the request has not arrived whole)
  *   answered         a hold whose answer went out
  *   client-closed    the client closed the connection first (it gave up, e.g. on its timeout)
  *   capped           a stall that reached `capMs`
  *   destroyed        disarmed, or the mock reset, while still open
- *   reset            a reset
+ *   reset            a reset: the connection closed with no response
  *
  * Every arming gets an `id`. disarm(key, id) disarms the key's fault only while it is that arming,
  * so a test whose cleanup runs late (after a jest timeout, say) cannot disarm the next test's fault
@@ -235,39 +237,25 @@ function createFaults (options) {
     if (fault == null || fault.hits >= fault.times) return false
     fault.hits += 1
     const startedAt = Date.now()
-    const request = { outcome: null, ms: null }
+    /* Its outcome while it is open is what the fault is doing to it: `held`, `stalled`, or `reset`,
+     * a reset that waits for the rest of the request. */
+    const request = { outcome: fault.fault === 'hold' ? 'held' : fault.fault === 'stall' ? 'stalled' : 'reset', ms: null }
     fault.requests.push(request)
-    const settle = (outcome) => {
-      request.outcome = outcome
-      request.ms = Date.now() - startedAt
-    }
     /* A response whose connection is gone may still be written to by a late timer or handler; with
      * no listener, the error that write raises would end the mock's process. */
     res.on('error', () => undefined)
 
-    if (fault.fault === 'reset') {
-      settle('reset')
-      const close = () => {
-        if (fault.close === 'rst') req.socket.resetAndDestroy()
-        else req.socket.destroy()
-        log(`fault on '${key}': connection closed with no response (${fault.close})`)
-      }
-      /* After the whole request has arrived, so the client reads the close as an answer that never
-       * came, not as a refused upload. */
-      req.once('end', close)
-      req.resume()
-      return true
-    }
-
-    request.outcome = fault.fault === 'hold' ? 'held' : 'stalled'
     let timer = null
+    /* A hold's or a stall's: the handler's writes, captured. */
+    let recorder = null
     /* Ends the request's fault once: the first of its own end, the client closing, or a disarm. */
     const end = (outcome) => {
       if (request.ms !== null) return false
-      settle(outcome)
+      request.outcome = outcome
+      request.ms = Date.now() - startedAt
       clearTimeout(timer)
       open.delete(connection)
-      recorder.restore()
+      recorder?.restore()
       return true
     }
     const connection = {
@@ -278,6 +266,31 @@ function createFaults (options) {
         log(`fault on '${key}': ${fault.fault} ended, ${outcome}`)
       },
     }
+    open.add(connection)
+    res.once('close', () => {
+      if (end('client-closed')) log(`fault on '${key}': the client closed the connection during the ${fault.fault}`)
+    })
+
+    if (fault.fault === 'reset') {
+      const close = () => {
+        if (!end('reset')) return
+        if (fault.close === 'rst') req.socket?.resetAndDestroy()
+        else req.socket?.destroy()
+        log(`fault on '${key}': connection closed with no response (${fault.close})`)
+      }
+      /* After the whole request has arrived, so the client reads the close as an answer that never
+       * came, not as a refused upload. Until then it is open: a disarm or a reset destroys it, and a
+       * client that gives up first is `client-closed`. A request whose body the mock read before
+       * the route ran has arrived whole already, and emits no second 'end'. */
+      if (req.readableEnded) {
+        close()
+      } else {
+        req.once('end', close)
+        req.resume()
+      }
+      return true
+    }
+
     /* A hold's answer goes out once `delayMs` has passed (`due`) and the handler has answered,
      * whichever comes last. */
     let due = false
@@ -286,7 +299,7 @@ function createFaults (options) {
       for (const [name, args] of recorder.calls) recorder.originals[name].apply(res, args)
       log(`fault on '${key}': held answer sent after ${request.ms} ms`)
     }
-    const recorder = fault.fault === 'hold'
+    recorder = fault.fault === 'hold'
       ? capture(res, () => {
         if (due) release()
       })
@@ -304,10 +317,6 @@ function createFaults (options) {
         log(`fault on '${key}': stalled after the headers and ${sent} of ${body.length} body byte(s)`)
         timer = setTimeout(() => connection.close('capped'), fault.capMs)
       })
-    open.add(connection)
-    res.once('close', () => {
-      if (end('client-closed')) log(`fault on '${key}': the client closed the connection during the ${fault.fault}`)
-    })
 
     if (fault.fault === 'hold') {
       timer = setTimeout(() => {
