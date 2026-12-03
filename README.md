@@ -91,7 +91,7 @@ integration it started in `afterAll`, which removes its jobs. If a run is interr
 `-p dmi-e2e-s<n>`; see "Parallel runs — slots" below). A run without `HARNESS_KEEP_UP` tears Redis
 down every time, so it is never affected. A container a killed run's scenario had paused (see
 "Service control") is unpaused before the next run starts its containers, since `compose up` refuses
-a paused one, and setup does not go on until every container of the project is running. A Mongo
+a paused one, and setup does not go on until every container of the run's services is running. A Mongo
 failpoint a killed run left armed is turned off the same way, before dmi-api starts.
 
 ### Parallel runs — slots
@@ -802,7 +802,7 @@ and a count of what it hit, read back to prove the fault fired.
 
 | `fault` | Options | What the mock does | What a Node client sees (Node 20, axios on `http`) |
 |---|---|---|---|
-| `hold` | `delayMs` (required, ≤ 10 min) | Runs the route's handler on arrival, so its answer and whatever else it does (an order created, a scenario used up) are fixed then, and sends the answer `delayMs` later. | The answer, late. A client whose timeout is shorter gives up first and gets nothing. |
+| `hold` | `delayMs` (required, ≤ 10 min) | Runs the route's handler on arrival, so its answer and whatever else it does (an order created, a scenario used up) are fixed then, and sends the answer `delayMs` later, or once the handler has answered if that is later (a handler that reads the request body answers only once the body is in); until then the request is held, and open like any other. | The answer, late. A client whose timeout is shorter gives up first and gets nothing. |
 | `reset` | `close`: `rst` (default) or `fin` | Never runs the route. Once the request has arrived whole, closes the connection with no response: a TCP RST (`socket.resetAndDestroy()`), or a plain FIN (`socket.destroy()`). | `rst`: `ECONNRESET`, "read ECONNRESET". `fin`: `ECONNRESET`, "socket hang up". The same for GET and POST, with keep-alive or without. |
 | `stall` | `bytes` (default 0), `capMs` (default 120 s, ≤ 10 min) | Runs the route's handler on arrival, sends its status line and headers and the first `bytes` bytes of its body (never all of it: the headers still announce its full length), then nothing. After `capMs` the connection is closed. | A response whose body never completes. Its own timeout fires, or, at `capMs`, the body is cut short. axios 1.17 reports both alike, with the response attached: `ERR_BAD_RESPONSE`, "stream has been aborted", not a timeout. |
 
@@ -819,7 +819,8 @@ lists, in arrival order, each request it took: its `outcome` and the millisecond
 it (`ms`, null while open). The outcomes are `held` and `stalled` (still open), `answered` (a hold
 sent its answer), `client-closed` (the client closed the connection first, e.g. on its own
 timeout), `capped` (a stall reached `capMs`), `destroyed` (disarmed or reset while open), and
-`reset`. A fault stays listed once it is used up, with that record, until it is disarmed. Options
+`reset` (open, with `ms` null, until the rest of the request has arrived and the connection is
+closed). A fault stays listed once it is used up, with that record, until it is disarmed. Options
 a fault does not take, and keys the mock does not have, are refused with a 400 naming the allowed
 ones.
 
@@ -827,7 +828,9 @@ ones.
 
 - Disarming a key (`DELETE`) and `POST /__control__/reset` destroy every connection its fault still
   holds or stalls. The client sees the request fail; it never gets a late answer.
-- Every open connection also has its own end: a hold's `delayMs`, a stall's `capMs`.
+- Every open connection also has its own end: a hold's `delayMs`, a stall's `capMs`. A hold whose
+  handler, and a reset that, still waits for the request body ends once the body is in, or, if it
+  never comes, at Node's own `requestTimeout` (300 s, with a 408), as any request does.
 - `DELETE …?id=<id>` disarms the fault only while it is that arming, so a cleanup that runs late
   (after a jest timeout) cannot disarm the next test's fault on the same key. The ids come from one
   counter per mock that never restarts while it runs, not on `POST /__control__/reset` either, so an
@@ -904,14 +907,15 @@ expect(paused.containers).toEqual([`${env.composeProject}-redis-1`])
   anything: `refusing to pause redis: with HARNESS_MANAGE_CONTAINERS=0 the stack is not the harness's
   to stop (it did not start it)`. `stopDmiApi` refuses the same way with `HARNESS_MANAGE_APP=0`. A
   test that faults a service therefore fails at its first control, naming the variable.
-- **Nothing stays down.** Each fault is entered in a ledger as it is made (`disrupted()` lists it:
-  service, fault, containers, since when, by which test). `restoreServices()` undoes every entry,
-  waits until compose reports every container of the project running, and checks each restored
+- **Nothing stays down.** Each fault is entered in a ledger before it is made (`disrupted()` lists
+  it: service, fault, containers, since when, by which test), and leaves it only once its service
+  answers again. `restoreServices()` undoes every entry (after the command making it, if that is
+  still running), waits until compose reports every container of the run's services running, and checks each restored
   service answers (Redis a `PING`, the broker an MQTT publish, MySQL a query, the mock `/status`);
   it throws naming whatever is still down. A describe that injects faults calls it from
   `afterEach`, so a test that fails or times out midway still hands the next test a whole stack,
-  and asserts at its start, with `assertStackWhole()`, that every container is running and nothing
-  is in the ledger. A test's controls (`serviceFaults()`) stop working once `restoreServices()` has
+  and asserts at its start, with `assertStackWhole()`, that every container of the run's services is
+  running and nothing is in the ledger. A test's controls (`serviceFaults()`) stop working once `restoreServices()` has
   run after it: jest keeps running a test body it abandoned on a timeout, and that body must not
   fault the stack under the next test, nor restore that test's faults (its `restore` does nothing).
 - **Redis.** `flushRedis()` empties it (`FLUSHALL`, through `redis-cli` in the container: no client
