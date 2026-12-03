@@ -113,6 +113,11 @@ that reading is wrong, mock and integration agree on a fiction and the test is g
   assertion passes with the results channel severed outright. It has to wait on the report reaching
   `FINAL`. Ask of every completion assertion: **which channels can satisfy this, and is the one I
   mean the only one?**
+- **A `COMPLETED` order does not mean its report is filed.** dmi-api takes a results batch as two
+  messages and handles them separately: one moves the order to `COMPLETED`, the other files the
+  report and emits `report:updated`, tens of milliseconds later. A test that reads the report after
+  seeing `COMPLETED` waits for it to reach `FINAL` first; read once, it was still `REGISTERED` in 2
+  of 32 idexx nightlies (dmi-e2e#54).
 - **The idexx integration decides device inclusion from the provider catalogue.** It fetches
   `/ref/tests`, and an order with any `inHouse` code must carry a `devices` serial or it is refused
   before reaching the provider; an all-reference-lab order has its devices stripped. The mock's

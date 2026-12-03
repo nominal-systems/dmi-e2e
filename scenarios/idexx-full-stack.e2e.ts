@@ -311,6 +311,18 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
     }, 100_000)
 
     it('a report with test results is readable over HTTP', async () => {
+      /* COMPLETED above does not mean the report is filed. dmi-api takes a results batch as two
+       * messages and handles them separately: one moves the order to COMPLETED, the other files the
+       * report and emits report:updated, tens of milliseconds later. The completion test's 2 s poll
+       * can land in between, and a report read there is still REGISTERED (dmi-e2e#54). Wait for
+       * FINAL rather than read the report in that gap. A report that never gets there still fails
+       * below, on its status. */
+      await pollUntil(
+        async () => await org.api.get(`/orders/${orderId}/report`),
+        (r) => r.body?.status === 'FINAL',
+        30_000,
+        1_000,
+      )
       const report = expectOk<{
         id: string
         status: string
