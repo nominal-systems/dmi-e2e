@@ -84,8 +84,19 @@ export async function waitForReportStatus (api: ApiClient, orderId: string, stat
 export interface LifecycleEvent {
   seq: number
   type: string
-  data?: { orderId?: string, reportId?: string }
+  data?: { orderId?: string, reportId?: string, status?: string }
 }
+
+/* An event type, or a type and the status its data must carry: an `order:updated` says which status
+ * the order moved to, and only one of them may be the one the test means. */
+export type EventMatch = string | { type: string, status: string }
+
+const describeMatch = (match: EventMatch): string => typeof match === 'string' ? match : `${match.type} (${match.status})`
+const matches = (event: LifecycleEvent, match: EventMatch): boolean => typeof match === 'string'
+  ? event.type === match
+  : event.type === match.type && event.data?.status === match.status
+
+const EVENTS_PAGE = 1000
 
 /* Wait until every one of `types` is among this order's or report's events after `afterSeq` (0: all
  * of them), and return all of the order's and report's events for the caller's own
@@ -94,22 +105,31 @@ export interface LifecycleEvent {
 export async function waitForEvents (
   api: ApiClient,
   ids: { orderId: string, reportId?: string },
-  types: string[],
+  types: EventMatch[],
   { afterSeq = 0, timeoutMs = FOLLOWING_STATE_WAIT_MS, label }: StateWait & { afterSeq?: number } = {},
 ): Promise<LifecycleEvent[]> {
   const read = async (): Promise<LifecycleEvent[]> => {
-    const stream = expectOk<{ data: LifecycleEvent[] }>(await api.get('/events', { start_seq: 0, limit: 1000 }), 'list events')
+    const stream = expectOk<{ total: number, data: LifecycleEvent[] }>(
+      await api.get('/events', { start_seq: 0, limit: EVENTS_PAGE }),
+      'list events',
+    )
+    /* One page holds the organization's whole stream, as long as it is a fresh one. Past a page, an
+     * event this wait needs could be on another page and look as if it never came: refuse instead. */
+    if (stream.total > stream.data.length) {
+      throw new Error(`the organization has ${stream.total} events, more than one ${EVENTS_PAGE}-event page; waitForEvents reads one`)
+    }
     return stream.data.filter((event) =>
       event.data?.orderId === ids.orderId || (ids.reportId !== undefined && event.data?.reportId === ids.reportId))
   }
   const missing = (events: LifecycleEvent[]): string[] => {
-    const seen = new Set(events.filter((event) => event.seq > afterSeq).map((event) => event.type))
-    return types.filter((type) => !seen.has(type))
+    const after = events.filter((event) => event.seq > afterSeq)
+    return types.filter((match) => !after.some((event) => matches(event, match))).map(describeMatch)
   }
   const events = await pollUntil(read, (current) => missing(current).length === 0, timeoutMs, STATE_POLL_MS)
   const notSeen = missing(events)
   if (notSeen.length > 0) {
-    const seen = [...new Set(events.filter((event) => event.seq > afterSeq).map((event) => event.type))]
+    const seen = [...new Set(events.filter((event) => event.seq > afterSeq)
+      .map((event) => event.data?.status !== undefined ? `${event.type} (${event.data.status})` : event.type))]
     throw new Error(
       `${label !== undefined ? `${label}: ` : ''}no ${notSeen.join(', ')} for order ${ids.orderId}` +
       `${ids.reportId !== undefined ? ` / report ${ids.reportId}` : ''}${afterSeq > 0 ? ` after seq ${afterSeq}` : ''} ` +

@@ -1,7 +1,7 @@
 import { randomUUID } from 'crypto'
 import { ApiClient, expectOk } from '../src/api-client'
 import { env } from '../src/env'
-import { pollUntil, waitForEvents, waitForReportStatus } from '../src/poll'
+import { FOLLOWING_STATE_WAIT_MS, pollUntil, waitForEvents, waitForReportStatus } from '../src/poll'
 import { lookupRefCode } from '../src/refs'
 import { adminLogin, orderPayload, seedOrganization, SeededOrg } from '../src/seed'
 import { closePool, countOrdersForOrganization } from '../src/sql'
@@ -344,13 +344,19 @@ describe('antech-v3 full-stack (classic Antech mock)', () => {
       /* The results processor acks by LabAccessionID after emitting. Asserting it proves the poll ran
        * to completion rather than dying midway — worth checking explicitly here because a failing
        * antech results poll is silent, so a half-finished poll would otherwise look identical to a
-       * healthy one. */
-      const received = expectOk<{ resultAcked: boolean }>(
-        await mock.get(`/__control__/orders/${requisitionId}`),
-        'read order from mock control plane',
+       * healthy one. Polled, not read once: the processor acknowledges after it emits, so a COMPLETED
+       * order does not mean the acknowledgement has reached the mock yet. */
+      const received = await pollUntil(
+        async () => expectOk<{ resultAcked: boolean }>(
+          await mock.get(`/__control__/orders/${requisitionId}`),
+          'read order from mock control plane',
+        ),
+        (order) => order.resultAcked,
+        FOLLOWING_STATE_WAIT_MS,
+        1_000,
       )
 
-      expect(received.resultAcked).toBe(true)
+      expect({ resultAckedAfterWaiting: received.resultAcked }).toEqual({ resultAckedAfterWaiting: true })
     })
 
     it('a report with test results is readable over HTTP', async () => {
@@ -431,8 +437,11 @@ describe('antech-v3 full-stack (classic Antech mock)', () => {
 
     it('Mongo events show the order and report lifecycle, including the result loop', async () => {
       /* A FINAL report does not mean the result's events are written yet (src/poll.ts): wait for the
-       * two the result loop emits, then read the whole lifecycle from what came back. */
-      const mine = await waitForEvents(org.api, { orderId, reportId }, ['order:updated', 'report:updated'], {
+       * two the result loop emits, then read the whole lifecycle from what came back. The order:updated
+       * waited for is the result's, COMPLETED: the watermark is taken before the orders poll
+       * acknowledges the order, so that poll's own order:updated lands after it too, and a bare
+       * `order:updated` would be satisfied before any result exists. */
+      const mine = await waitForEvents(org.api, { orderId, reportId }, [{ type: 'order:updated', status: 'COMPLETED' }, 'report:updated'], {
         afterSeq: seqBeforeSeed,
       })
 

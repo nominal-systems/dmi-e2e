@@ -3008,7 +3008,10 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       )
       expect({ order: mateRequisitionId, status: mate.body?.status }).toEqual({ order: mateRequisitionId, status: 'PARTIAL' })
 
-      const told = await eventsFor(watermark, { orderId: mateOrderId })
+      /* Waited for, not read once: the orders channel saves the order before it writes its
+       * order:updated, so the PARTIAL above does not mean the event is there yet (src/poll.ts). */
+      const told = (await waitForEvents(org.api, { orderId: mateOrderId }, ['order:updated'], { afterSeq: watermark }))
+        .filter((event) => event.seq > watermark)
       expect({ events: countByType(told), statuses: told.map((event) => event.data?.status) }).toEqual({
         events: { 'order:updated': 1 },
         statuses: ['PARTIAL'],

@@ -1,7 +1,7 @@
 import { randomUUID } from 'crypto'
 import { ApiClient, expectOk } from '../src/api-client'
 import { env } from '../src/env'
-import { pollUntil, waitForOrderStatus } from '../src/poll'
+import { FOLLOWING_STATE_WAIT_MS, pollUntil, waitForOrderStatus } from '../src/poll'
 import { lookupRefCode } from '../src/refs'
 import { adminLogin, orderPayload, seedOrganization, SeededOrg } from '../src/seed'
 import { closePool, query } from '../src/sql'
@@ -2002,11 +2002,17 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
       }
 
       /* Both acknowledged, so the feed really drained rather than the reports arriving by some
-       * other route. */
-      const sets = expectOk<{ resultSets: Array<{ kitCode: string, acknowledged: boolean }> }>(
-        await mock.get('/__control__/result-sets'),
-        'read the mock result sets after the batch recovered',
-      ).resultSets
+       * other route. Polled, as above: the engine acknowledges just after emitting, which does not
+       * order the acknowledgement before the report turning FINAL. */
+      const sets = await pollUntil(
+        async () => expectOk<{ resultSets: Array<{ kitCode: string, acknowledged: boolean }> }>(
+          await mock.get('/__control__/result-sets'),
+          'read the mock result sets after the batch recovered',
+        ).resultSets,
+        (resultSets) => [KIT_BATCH_HEALTHY, KIT_BATCH_PDF_FAILS].every((kitCode) => resultSets.find((set) => set.kitCode === kitCode)?.acknowledged === true),
+        FOLLOWING_STATE_WAIT_MS,
+        1_000,
+      )
       expect(sets.find((set) => set.kitCode === KIT_BATCH_HEALTHY)?.acknowledged).toBe(true)
       expect(sets.find((set) => set.kitCode === KIT_BATCH_PDF_FAILS)?.acknowledged).toBe(true)
     }, COMPLETION_WAIT_MS + 60_000)

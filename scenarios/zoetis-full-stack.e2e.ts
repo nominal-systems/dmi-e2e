@@ -1,6 +1,6 @@
 import { ApiClient, expectOk } from '../src/api-client'
 import { env } from '../src/env'
-import { pollUntil, waitForEvents, waitForOrderStatus } from '../src/poll'
+import { FOLLOWING_STATE_WAIT_MS, pollUntil, waitForEvents, waitForOrderStatus } from '../src/poll'
 import { lookupRefCode } from '../src/refs'
 import { adminLogin, orderPayload, seedOrganization, SeededOrg } from '../src/seed'
 import { closePool } from '../src/sql'
@@ -453,13 +453,19 @@ describe('zoetis full-stack (Zoetis mock)', () => {
       /* The results processor acks by client_order_id after emitting. Asserting it proves the poll
        * ran to completion rather than dying midway — worth checking explicitly because a failing
        * zoetis poll is silent (the processor catches and logs), so a half-finished poll would
-       * otherwise look identical to a healthy one. */
-      const received = expectOk<{ resultAcknowledged: boolean }>(
-        await mock.get(`/__control__/orders/${requisitionId}`),
-        'read order from mock control plane',
+       * otherwise look identical to a healthy one. Polled, not read once: the processor acknowledges
+       * after it emits, so a FINAL report does not mean the acknowledgement has reached the mock yet. */
+      const received = await pollUntil(
+        async () => expectOk<{ resultAcknowledged: boolean }>(
+          await mock.get(`/__control__/orders/${requisitionId}`),
+          'read order from mock control plane',
+        ),
+        (order) => order.resultAcknowledged,
+        FOLLOWING_STATE_WAIT_MS,
+        1_000,
       )
 
-      expect(received.resultAcknowledged).toBe(true)
+      expect({ resultAcknowledgedAfterWaiting: received.resultAcknowledged }).toEqual({ resultAcknowledgedAfterWaiting: true })
     })
 
     it('the integration acknowledged the order itself, via the link href the mock advertised', async () => {
@@ -890,9 +896,16 @@ describe('zoetis full-stack (Zoetis mock)', () => {
       /* Asserted, not assumed: both orders completing is equally true of two separate one-document
        * batches, which would leave the array path just as untested as before. The high-water mark is
        * the only thing that distinguishes the two. */
-      const feeds = expectOk<{ maxLabReportsInOneBatch: number, maxDistinctOrdersInOneAck: number }>(
-        await mock.get('/__control__/feeds'),
-        'read the mock feed high-water marks',
+      /* Polled until the batch's acknowledgement is in: the processor acknowledges after it emits, so
+       * both reports FINAL does not mean the mock has seen the acknowledgement yet. */
+      const feeds = await pollUntil(
+        async () => expectOk<{ maxLabReportsInOneBatch: number, maxDistinctOrdersInOneAck: number }>(
+          await mock.get('/__control__/feeds'),
+          'read the mock feed high-water marks',
+        ),
+        (marks) => marks.maxDistinctOrdersInOneAck >= 2,
+        FOLLOWING_STATE_WAIT_MS,
+        1_000,
       )
       expect(feeds.maxLabReportsInOneBatch).toBeGreaterThanOrEqual(2)
 

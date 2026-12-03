@@ -117,7 +117,9 @@ that reading is wrong, mock and integration agree on a fiction and the test is g
   its report is filed, nor a FINAL report its order or its event: dmi-api handles a result's two
   messages independently. `waitForOrderStatus`, `waitForReportStatus` and `waitForEvents` wait and
   then fail naming what they last saw; the comment above them says why
-  ([dmi-e2e#54](https://github.com/nominal-systems/dmi-e2e/issues/54)).
+  ([dmi-e2e#54](https://github.com/nominal-systems/dmi-e2e/issues/54)). The same holds at the mock:
+  an integration acknowledges a result after it emits it, so poll for an acknowledgement rather than
+  read it once after a dmi-api state.
 - **The idexx integration decides device inclusion from the provider catalogue.** It fetches
   `/ref/tests`, and an order with any `inHouse` code must carry a `devices` serial or it is refused
   before reaching the provider; an all-reference-lab order has its devices stripped. The mock's
