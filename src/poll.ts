@@ -63,9 +63,9 @@ async function waitForStatus (
   )
   if (!last.ok || last.body?.status !== status) {
     const seen = last.ok ? `still ${String(last.body?.status)}` : `answering HTTP ${last.status}`
+    const subject = what === 'order' ? `order ${orderId}` : `the report of order ${orderId}`
     throw new Error(
-      `${label !== undefined ? `${label}: ` : ''}the ${what} of order ${orderId} was ${seen} ` +
-      `after waiting ${timeoutMs / 1000} s for ${status}`,
+      `${label !== undefined ? `${label}: ` : ''}${subject} was ${seen} after waiting ${timeoutMs / 1000} s for ${status}`,
     )
   }
   return last.body
