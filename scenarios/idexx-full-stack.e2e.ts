@@ -311,18 +311,19 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
     }, 100_000)
 
     it('a report with test results is readable over HTTP', async () => {
-      /* COMPLETED above does not mean the report is filed. dmi-api takes a results batch as two
-       * messages and handles them separately: one moves the order to COMPLETED, the other files the
-       * report and emits report:updated, tens of milliseconds later. The completion test's 2 s poll
-       * can land in between, and a report read there is still REGISTERED (dmi-e2e#54). Wait for
-       * FINAL rather than read the report in that gap. A report that never gets there still fails
-       * below, on its status. */
-      await pollUntil(
+      /* COMPLETED above does not mean the report is filed. The integration sends each results batch
+       * as two messages, and dmi-api handles them independently: one moves the order to COMPLETED,
+       * the other files the report, in no guaranteed order. The completion test's 2 s poll can land
+       * in between, and a report read there is still REGISTERED (dmi-e2e#54). So wait for FINAL,
+       * and if it never comes, say that the report did not get there in the time allowed, which a
+       * single read's "REGISTERED" could not tell apart from reading too early. */
+      const settled = await pollUntil(
         async () => await org.api.get(`/orders/${orderId}/report`),
         (r) => r.body?.status === 'FINAL',
         30_000,
         1_000,
       )
+      expect({ reportStatusAfterWaiting30s: settled.body?.status }).toEqual({ reportStatusAfterWaiting30s: 'FINAL' })
       const report = expectOk<{
         id: string
         status: string
@@ -377,20 +378,25 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
     })
 
     it('Mongo events show the order and report lifecycle', async () => {
-      const events = expectOk<{ data: Array<{ type: string, data?: { orderId?: string, reportId?: string } }> }>(
-        await org.api.get('/events', { start_seq: 0, limit: 1000 }),
-        'list events',
-      )
-
       /* Scope to this order/report: a cold run has just this one, but filter explicitly rather than
        * assume the stream is ours alone (/events was once unscoped across tenants, dmi-api#339). */
-      const types = new Set(
-        events.data
-          .filter((event) => event.data?.orderId === orderId || event.data?.reportId === reportId)
-          .map((event) => event.type),
-      )
+      const typesFor = async (): Promise<string[]> => {
+        const events = expectOk<{ data: Array<{ type: string, data?: { orderId?: string, reportId?: string } }> }>(
+          await org.api.get('/events', { start_seq: 0, limit: 1000 }),
+          'list events',
+        )
+        return Array.from(new Set(
+          events.data
+            .filter((event) => event.data?.orderId === orderId || event.data?.reportId === reportId)
+            .map((event) => event.type),
+        ))
+      }
+      /* A FINAL report does not mean its report:updated exists yet: dmi-api writes the event after it
+       * saves the report, and retries a throttled write after a second (dmi-e2e#54). Polled until it
+       * is in, so a run that never emits it still fails here, naming the types it did see. */
+      const types = await pollUntil(typesFor, (seen) => seen.includes('report:updated'), 30_000, 1_000)
 
-      expect(Array.from(types)).toEqual(
+      expect(types).toEqual(
         expect.arrayContaining(['order:created', 'order:updated', 'report:created', 'report:updated']),
       )
     })
