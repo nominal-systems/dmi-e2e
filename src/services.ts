@@ -16,10 +16,11 @@ import { stacks } from './stacks'
  * Only this run's containers can be reached. Every operation goes through the harness's own compose
  * invocation (`compose()` in src/containers.ts: the files, profile and project composeUp uses, the
  * project named with -p), and is first run in compose's dry-run mode: compose names the containers
- * the command would touch, and the command is refused unless every one of them is a container compose
- * lists for this slot's project. Two operations take the containers' ids from that same listing
- * instead: pausing a single replica of a replicated service, which compose has no command for, and
- * starting a stopped service again, whose dry run Compose 5.1.3 cannot answer (see undoOnce).
+ * the command would touch, and the command is refused unless it names at least one and every one of
+ * them is a container compose lists for this slot's project. Two operations take the containers' ids
+ * from that same listing instead: pausing a single replica of a replicated service, which compose has
+ * no command for, and starting a stopped service again, whose dry run Compose 5.1.3 cannot answer
+ * (see undoOnce).
  *
  * Nothing stays down. Each fault is entered in a ledger as it is made; `restoreServices()` undoes
  * every entry (a stopped service is started, a paused one unpaused), then waits until compose reports
@@ -99,12 +100,20 @@ export async function assertStackWhole (): Promise<void> {
   }
 }
 
-/* The container names a compose command would touch, read from its dry run (` Container <name>
- * <Verb>` lines), after refusing any that is not a container of this run's project. */
+/* The container names a compose command would touch, read from its dry run: the ` Container <name>
+ * <Verb>` lines of compose's plain progress (compose() asks for it), which Compose 2.x prefixes with
+ * ` DRY-RUN MODE - `. Refuses the command if the dry run names no container, since then nothing says
+ * what it would touch, or one that is not a container of this run's project. */
 async function composeTargets (args: string[]): Promise<string[]> {
   const { stdout, stderr } = await compose(['--dry-run', ...args])
-  const named = [...`${stdout}\n${stderr}`.matchAll(/^\s*Container (\S+) \S+/gm)].map((match) => match[1])
+  const named = [...`${stdout}\n${stderr}`.matchAll(/^\s*(?:DRY-RUN MODE -\s*)?Container (\S+) \S+/gm)].map((match) => match[1])
   const targets = [...new Set(named)]
+  if (targets.length === 0) {
+    throw new Error(
+      `refusing \`docker compose ${args.join(' ')}\`: its dry run names no container it would touch (is the service running?): ` +
+        JSON.stringify(`${stdout}\n${stderr}`.trim().slice(-500)),
+    )
+  }
   const ours = new Set((await projectContainers()).map((container) => container.name))
   const foreign = targets.filter((name) => !ours.has(name))
   if (foreign.length > 0) {
@@ -174,7 +183,6 @@ export async function stopService (service: string, test = currentTest()): Promi
   requireManagedContainers(`stop ${service}`)
   await knownService(service)
   const containers = await composeOn(['stop', service])
-  if (containers.length === 0) throw new Error(`compose stopped nothing for ${service}: was it running?`)
   const entry = enter({ service, fault: 'stopped', containers }, test)
   await waitForStates(service, containers, 'exited', 30_000)
   return entry
@@ -195,7 +203,6 @@ export async function pauseService (service: string, options: { replica?: number
     await promisify(execFile)('docker', ['pause', container.id])
     containers = [container.name]
   }
-  if (containers.length === 0) throw new Error(`compose paused nothing for ${service}: was it running?`)
   const entry = enter({ service, fault: 'paused', replica, containers }, test)
   await waitForStates(service, containers, 'paused', 30_000)
   return entry

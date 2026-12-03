@@ -134,7 +134,12 @@ export async function compose (args: string[], timeoutMs = 120_000): Promise<{ s
   try {
     return await promisify(execFile)('docker', fullArgs, {
       cwd: env.harnessRoot,
-      env: { ...process.env, COMPOSE_PROJECT_NAME: env.composeProject },
+      /* Plain progress whatever the caller's environment says: src/services.ts reads the containers a
+       * command touches from its ` Container <name> <Verb>` lines, which COMPOSE_PROGRESS=json, quiet
+       * or tty do not print. The variable, not `--progress`, which Compose before 2.19 does not know
+       * (before 2.36 the variable is ignored, and progress to a pipe is plain anyway). No ANSI, since
+       * plain progress refuses COMPOSE_ANSI=always. */
+      env: { ...process.env, COMPOSE_PROJECT_NAME: env.composeProject, COMPOSE_PROGRESS: 'plain', COMPOSE_ANSI: 'never' },
       timeout: timeoutMs,
       maxBuffer: 64 * 1024 * 1024,
     })
