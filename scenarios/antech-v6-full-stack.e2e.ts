@@ -3425,6 +3425,15 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
        * did; the tests that follow would otherwise find an engine holding a dead token for 12 hours. */
       afterEach(expectNothingLeftArmed)
 
+      /* Whether the worker's polls met a 401 revocation: both feeds refused, or one once a new login
+       * came after it. The two polls share the worker's cached token, so an integration that logs in
+       * again on a refused poll can cache the new token before the other poll reads it, and spare
+       * that poll its refusal. Without a login, both must be refused. */
+      function pollsRefused (now: Revocation | null): boolean {
+        const feeds = [now?.refused.getStatusLabOrder ?? 0, now?.refused.getAllResults ?? 0].filter((refusals) => refusals >= 1).length
+        return feeds === 2 || (feeds === 1 && (now?.logins ?? 0) >= 1)
+      }
+
       /* Before a revocation, both engine processes must hold a token it will refuse, as they do
        * after any earlier test: the worker once it has answered a poll of each feed, the api
        * process after a placement, which also caches the test guide's point-of-care codes (for an
@@ -3486,13 +3495,8 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
             stillArmed: armed.id,
           })
 
-          /* The worker's next ticks meet it on both feeds the polls read. */
-          polls = await pollUntil(
-            revocationNow,
-            (now) => (now?.refused.getStatusLabOrder ?? 0) >= 1 && (now?.refused.getAllResults ?? 0) >= 1,
-            NEGATIVE_WAIT_MS,
-            500,
-          )
+          /* The worker's next ticks meet it on the feeds the polls read. */
+          polls = await pollUntil(revocationNow, pollsRefused, NEGATIVE_WAIT_MS, 500)
 
           /* The old token is refused, in the envelope the mock answers a token it does not take
            * with; a token from a login made now is accepted. */
@@ -3508,11 +3512,11 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
           await disarmRevocation(armed.id)
         }
 
-        expect({
-          labOrderFeedRefused: (polls?.refused.getStatusLabOrder ?? 0) >= 1,
-          resultsFeedRefused: (polls?.refused.getAllResults ?? 0) >= 1,
+        expect({ pollsRefused: pollsRefused(polls), refused: polls?.refused, logins: polls?.logins }).toEqual({
+          pollsRefused: true,
           refused: polls?.refused,
-        }).toEqual({ labOrderFeedRefused: true, resultsFeedRefused: true, refused: polls?.refused })
+          logins: polls?.logins,
+        })
         expect(oldAnswer).toEqual({
           status: 401,
           body: {
@@ -3606,7 +3610,9 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
          * the next multiple of the interval since the epoch), so both read the cached token before
          * either has replaced it, both are refused, and each logs in: two logins in the same second,
          * one per poll, measured against dmi-engine-common `main`, where the polls do recover. That
-         * is the recovery working, not the defect. What the upper bound still catches is a token
+         * is the recovery working, not the defect. Should one poll's new token be cached before the
+         * other poll reads one, only the first is refused, and there is one login: so a refused poll
+         * is asked for, not both (`pollsRefused`). What the upper bound still catches is a token
          * that is not cached: a login on every tick. So the test watches two more orders polls after
          * both deliveries, which would bring such an integration to at least four. Nothing else logs
          * in while the revocation is armed here: this test places its two orders before arming it,
@@ -3695,11 +3701,11 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
         expect({ draft: draftStatus, report: reportStatus }).toEqual({ draft: 'SUBMITTED', report: 'FINAL' })
         const logins = revocation?.logins ?? 0
         expect({
-          labOrderFeedRefused: (revocation?.refused.getStatusLabOrder ?? 0) >= 1,
-          resultsFeedRefused: (revocation?.refused.getAllResults ?? 0) >= 1,
+          pollsRefused: pollsRefused(revocation),
           oneOrTwoLogins: logins >= 1 && logins <= 2,
           logins,
-        }).toEqual({ labOrderFeedRefused: true, resultsFeedRefused: true, oneOrTwoLogins: true, logins })
+          refused: revocation?.refused,
+        }).toEqual({ pollsRefused: true, oneOrTwoLogins: true, logins, refused: revocation?.refused })
       }, ORDER_ACK_WAIT_MS + NEGATIVE_WAIT_MS * 2 + COMPLETION_WAIT_MS * 2 + 30_000)
     })
 

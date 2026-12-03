@@ -2556,6 +2556,15 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
         })
       })
 
+      /* Whether the worker's polls met the revocation: both feeds refused, or one once a new login
+       * came after it. The two polls share the worker's cached token, so an integration that logs in
+       * again on a refused poll can cache the new token before the other poll reads it, and spare
+       * that poll its refusal. Without a login, both must be refused. */
+      function pollsRefused (now: Revocation | null): boolean {
+        const feeds = [now?.refused.kits ?? 0, now?.refused.resultSets ?? 0].filter((refusals) => refusals >= 1).length
+        return feeds === 2 || (feeds === 1 && (now?.logins ?? 0) >= 1)
+      }
+
       it('a revocation refuses the tokens issued before it on both feeds and at activation, accepts a token issued after it, and disarmed the polls resume', async () => {
         /* The positive twin of the tripwire below, which cannot tell "never recovers" from "the
          * revocation never reached the polls". The mock's revocation (its header, load-bearing
@@ -2615,12 +2624,7 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
             stillArmed: armed.id,
           })
 
-          polls = await pollUntil(
-            revocationNow,
-            (now) => (now?.refused.kits ?? 0) >= 1 && (now?.refused.resultSets ?? 0) >= 1,
-            NEGATIVE_WAIT_MS,
-            500,
-          )
+          polls = await pollUntil(revocationNow, pollsRefused, NEGATIVE_WAIT_MS, 500)
 
           const old = await fetch(kitsUrl, { headers: { authorization: `Bearer ${probeToken}`, accept: '*/*' } })
           oldAnswer = { status: old.status, body: await old.json() }
@@ -2640,11 +2644,11 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
           await disarmRevocation(armed.id)
         }
 
-        expect({
-          kitsFeedRefused: (polls?.refused.kits ?? 0) >= 1,
-          resultSetsFeedRefused: (polls?.refused.resultSets ?? 0) >= 1,
+        expect({ pollsRefused: pollsRefused(polls), refused: polls?.refused, logins: polls?.logins }).toEqual({
+          pollsRefused: true,
           refused: polls?.refused,
-        }).toEqual({ kitsFeedRefused: true, resultSetsFeedRefused: true, refused: polls?.refused })
+          logins: polls?.logins,
+        })
         expect(oldAnswer).toEqual({
           status: 401,
           body: { errors: [{ title: 'Permission Denied', detail: 'The access token is invalid', code: 401, status: '401' }] },
@@ -2772,10 +2776,10 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
         /* `processing` maps to PARTIAL. */
         expect(delivered).toEqual({ orderStatus: 'PARTIAL', reportStatus: 'FINAL' })
         expect({
-          kitsFeedRefused: (revocation?.refused.kits ?? 0) >= 1,
-          resultSetsFeedRefused: (revocation?.refused.resultSets ?? 0) >= 1,
+          pollsRefused: pollsRefused(revocation),
           loggedInAgain: (revocation?.logins ?? 0) >= 1,
-        }).toEqual({ kitsFeedRefused: true, resultSetsFeedRefused: true, loggedInAgain: true })
+          refused: revocation?.refused,
+        }).toEqual({ pollsRefused: true, loggedInAgain: true, refused: revocation?.refused })
       }, ORDER_WAIT_MS * 2 + NEGATIVE_WAIT_MS + COMPLETION_WAIT_MS + 60_000)
     })
   })
