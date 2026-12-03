@@ -22,13 +22,15 @@ import { stacks } from './stacks'
  * no command for, and starting a stopped service again, whose dry run Compose 5.1.3 cannot answer
  * (see undoOnce).
  *
- * Nothing stays down. Each fault is entered in a ledger as it is made; `restoreServices()` undoes
- * every entry (a stopped service is started, a paused one unpaused), then waits until compose reports
- * every container of the project running, and checks each restored service answers. A describe that
- * injects faults calls it from `afterEach`, so a test that fails or times out midway still hands the
- * next one a whole stack; the test's own `finally` restores the fault it made as soon as it is done
- * with it. A test takes its controls with `serviceFaults()`, and they stop working when that test
- * ends: a test body jest has abandoned on a timeout cannot fault the stack under the next test.
+ * Nothing stays down. Each fault is entered in a ledger before it is made, and leaves it only once
+ * its service answers again; `restoreServices()` undoes every entry (a stopped service is started, a
+ * paused one unpaused), then waits until compose reports every container of the project running,
+ * and checks each restored service answers. A describe that injects faults calls it from
+ * `afterEach`, so a test that fails or times out midway still hands the next one a whole stack; the
+ * test's own `finally` restores the fault it made as soon as it is done with it. A test takes its
+ * controls with `serviceFaults()`, and they stop working when that test ends: a test body jest has
+ * abandoned on a timeout can neither fault the stack under the next test nor restore that test's
+ * faults.
  * `disrupted()` lists what the ledger holds, and `servicesNotRunning()` what compose reports down,
  * whoever brought it down.
  *
@@ -169,8 +171,20 @@ function requireManagedContainers (what: string): void {
   }
 }
 
-function enter (disruption: Omit<Disruption, 'since' | 'test'>, test: string): Disruption {
+/* Called just before a fault is made, with the generation it was begun in: one begun before
+ * restoreServices() ran, by a test body jest has since abandoned, must not land on the stack that
+ * was handed to the next test. */
+function stillCurrent (opened: number, what: string, test: string): void {
+  if (generation !== opened) {
+    throw new Error(`refusing to ${what}: "${test}" began it before the stack was restored, so that test has ended`)
+  }
+}
+
+/* Enters a fault in the ledger before it is made (refusing a target that already holds one), so
+ * that a fault that fails midway is still there for the restore to undo. */
+function enter (disruption: Omit<Disruption, 'since' | 'test'>, test: string, opened: number): Disruption {
   const key = ledgerKey(disruption.service, disruption.replica)
+  stillCurrent(opened, `${disruption.fault === 'stopped' ? 'stop' : 'pause'} ${key}`, test)
   if (ledger.has(key)) throw new Error(`${key} is already ${ledger.get(key)?.fault}; restore it first`)
   const entry = { ...disruption, since: new Date().toISOString(), test }
   ledger.set(key, entry)
@@ -180,10 +194,13 @@ function enter (disruption: Omit<Disruption, 'since' | 'test'>, test: string): D
 /* `docker compose stop <service>`: every container of the service, which stays stopped until
  * restored. */
 export async function stopService (service: string, test = currentTest()): Promise<Disruption> {
+  const opened = generation
   requireManagedContainers(`stop ${service}`)
   await knownService(service)
-  const containers = await composeOn(['stop', service])
-  const entry = enter({ service, fault: 'stopped', containers }, test)
+  const command = ['stop', service]
+  const containers = await composeTargets(command)
+  const entry = enter({ service, fault: 'stopped', containers }, test, opened)
+  await compose(command)
   await waitForStates(service, containers, 'exited', 30_000)
   return entry
 }
@@ -192,19 +209,21 @@ export async function stopService (service: string, test = currentTest()): Promi
  * answers), or, with a replica number, that one container alone: compose's pause has no per-replica
  * form, so the container's id is the one compose lists for that replica. */
 export async function pauseService (service: string, options: { replica?: number } = {}, test = currentTest()): Promise<Disruption> {
+  const opened = generation
   const { replica } = options
   requireManagedContainers(`pause ${replica == null ? service : `${service} replica ${replica}`}`)
-  let containers: string[]
+  let entry: Disruption
   if (replica == null) {
     await knownService(service)
-    containers = await composeOn(['pause', service])
+    const command = ['pause', service]
+    entry = enter({ service, fault: 'paused', containers: await composeTargets(command) }, test, opened)
+    await compose(command)
   } else {
     const container = await replicaOf(service, replica)
+    entry = enter({ service, fault: 'paused', replica, containers: [container.name] }, test, opened)
     await promisify(execFile)('docker', ['pause', container.id])
-    containers = [container.name]
   }
-  const entry = enter({ service, fault: 'paused', replica, containers }, test)
-  await waitForStates(service, containers, 'paused', 30_000)
+  await waitForStates(service, entry.containers, 'paused', 30_000)
   return entry
 }
 
@@ -212,10 +231,15 @@ export async function pauseService (service: string, options: { replica?: number
  * its SIGTERM (compose's own default is 10). Not a lasting fault, so nothing is entered in the
  * ledger: a container that does not come back (an engine that refuses to start) is what
  * restoreServices() waits for. */
-export async function restartService (service: string, stopTimeoutS = 10): Promise<string[]> {
+export async function restartService (service: string, stopTimeoutS = 10, test = currentTest()): Promise<string[]> {
+  const opened = generation
   requireManagedContainers(`restart ${service}`)
   await knownService(service)
-  return await composeOn(['restart', '-t', String(stopTimeoutS), service])
+  const command = ['restart', '-t', String(stopTimeoutS), service]
+  const containers = await composeTargets(command)
+  stillCurrent(opened, `restart ${service}`, test)
+  await compose(command)
+  return containers
 }
 
 /* Sends dmi-api `signal` (SIGTERM, as a pod stop does) and resolves once it has exited (see
@@ -227,7 +251,7 @@ export async function stopDmiApi (signal: NodeJS.Signals = 'SIGTERM', test = cur
   }
   const running = runningDmiApi()
   if (running == null) throw new Error('refusing to stop dmi-api: no dmi-api this run started is running')
-  enter({ service: DMI_API, fault: 'stopped', containers: [`dmi-api (pid ${running.pid})`], pid: running.pid }, test)
+  enter({ service: DMI_API, fault: 'stopped', containers: [`dmi-api (pid ${running.pid})`], pid: running.pid }, test, generation)
   return await signalDmiApi(signal, timeoutMs)
 }
 
@@ -256,9 +280,19 @@ async function undo (entry: Disruption): Promise<void> {
 async function undoOnce (entry: Disruption): Promise<void> {
   if (entry.service === DMI_API) {
     await startDmiApiAgain(entry)
-    ledger.delete(ledgerKey(entry.service))
-    return
+  } else {
+    await startOrUnpause(entry)
+    await waitForStates(entry.service, entry.containers, 'running', 60_000)
+    await waitForServiceReady(entry.service)
   }
+  /* Out of the ledger only now: a restore that fails midway (in a test's `finally`) leaves the entry
+   * for the next restore (afterEach's) to finish, the readiness check included. */
+  const key = ledgerKey(entry.service, entry.replica)
+  if (ledger.get(key) === entry) ledger.delete(key)
+}
+
+/* Starts what the entry stopped, or unpauses what it paused, of those containers still so. */
+async function startOrUnpause (entry: Disruption): Promise<void> {
   const containers = await projectContainers(entry.service)
   const still = containers.filter((container) => entry.containers.includes(container.name) && container.state === (entry.fault === 'stopped' ? 'exited' : 'paused'))
   if (still.length > 0) {
@@ -275,9 +309,6 @@ async function undoOnce (entry: Disruption): Promise<void> {
       await promisify(execFile)('docker', ['unpause', still[0].id])
     }
   }
-  ledger.delete(ledgerKey(entry.service, entry.replica))
-  await waitForStates(entry.service, entry.containers, 'running', 60_000)
-  await waitForServiceReady(entry.service)
 }
 
 /* Restores one fault this scenario made (a no-op if it holds none for that target). */
@@ -330,7 +361,9 @@ export async function waitForEveryServiceRunning (timeoutMs: number): Promise<Aw
 
 /* The controls one test uses. They refuse to act once restoreServices() has run after the test (from
  * afterEach): a body jest abandoned on a timeout keeps running, and must not fault the stack under
- * the test after it. */
+ * the test after it, nor undo that test's faults. So `restore` then does nothing (restoreServices()
+ * has undone what this test made; what the ledger holds by then is a later test's), and a fault that
+ * was under way when restoreServices() ran is refused before it is made. */
 export interface ServiceFaults {
   stop: (service: string) => Promise<Disruption>
   pause: (service: string, options?: { replica?: number }) => Promise<Disruption>
@@ -351,9 +384,9 @@ export function serviceFaults (): ServiceFaults {
   return {
     stop: async (service) => { open(); return await stopService(service, test) },
     pause: async (service, options) => { open(); return await pauseService(service, options, test) },
-    restart: async (service, stopTimeoutS) => { open(); return await restartService(service, stopTimeoutS) },
-    restore: async (service, options) => { await restoreService(service, options) },
-    flushRedis: async () => { open(); return await flushRedis() },
+    restart: async (service, stopTimeoutS) => { open(); return await restartService(service, stopTimeoutS, test) },
+    restore: async (service, options) => { if (generation === mine) await restoreService(service, options) },
+    flushRedis: async () => { open(); return await flushRedis(test) },
     stopDmiApi: async (signal) => { open(); return await stopDmiApi(signal, test) },
   }
 }
@@ -376,9 +409,11 @@ export interface RedisFlush {
 /* FLUSHALL on the project's Redis: every Bull queue, repeatable job and lock of every integration is
  * gone, as after a cutover to an empty instance. Reports the key counts on either side, so a test can
  * assert that there was something to lose. */
-export async function flushRedis (): Promise<RedisFlush> {
+export async function flushRedis (test = currentTest()): Promise<RedisFlush> {
+  const opened = generation
   requireManagedContainers('flush Redis')
   const keysBefore = Number(await redisCli('DBSIZE'))
+  stillCurrent(opened, 'flush Redis', test)
   const reply = await redisCli('FLUSHALL')
   if (reply !== 'OK') throw new Error(`FLUSHALL answered '${reply}'`)
   return { keysBefore, keysAfter: Number(await redisCli('DBSIZE')) }

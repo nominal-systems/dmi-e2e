@@ -913,7 +913,7 @@ expect(paused.containers).toEqual([`${env.composeProject}-redis-1`])
   and asserts at its start, with `assertStackWhole()`, that every container is running and nothing
   is in the ledger. A test's controls (`serviceFaults()`) stop working once `restoreServices()` has
   run after it: jest keeps running a test body it abandoned on a timeout, and that body must not
-  fault the stack under the next test.
+  fault the stack under the next test, nor restore that test's faults (its `restore` does nothing).
 - **Redis.** `flushRedis()` empties it (`FLUSHALL`, through `redis-cli` in the container: no client
   library) and reports the key count before and after; `repeatableJobsNaming(id)` lists the Bull
   repeat registrations that name an integration; `redisAnswers(ms)` says whether Redis answers a
