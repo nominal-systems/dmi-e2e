@@ -1,6 +1,6 @@
 import { ApiClient, expectOk } from '../src/api-client'
 import { env } from '../src/env'
-import { pollUntil } from '../src/poll'
+import { pollUntil, waitForEvents, waitForOrderStatus } from '../src/poll'
 import { lookupRefCode } from '../src/refs'
 import { adminLogin, orderPayload, seedOrganization, SeededOrg } from '../src/seed'
 import { closePool } from '../src/sql'
@@ -434,8 +434,9 @@ describe('zoetis full-stack (Zoetis mock)', () => {
        * the results channel, i.e. only if `PracticeRef == externalId` reconciliation actually
        * happened — which is the claim this loop rests on.
        *
-       * The order status is still asserted, after the wait: it is a real part of the loop closing,
-       * just not the part that proves reconciliation. */
+       * The order status is still asserted, after the wait and through a wait of its own: it is a real
+       * part of the loop closing, just not the part that proves reconciliation, and a FINAL report
+       * does not mean the order is saved yet (src/poll.ts). */
       const report = await pollUntil(
         async () => await org.api.get(`/orders/${orderId}/report`),
         (r) => r.body?.status === 'FINAL',
@@ -445,8 +446,7 @@ describe('zoetis full-stack (Zoetis mock)', () => {
 
       expect(report.body.status).toBe('FINAL')
 
-      const order = await org.api.get(`/orders/${orderId}`)
-      expect(order.body.status).toBe('COMPLETED')
+      await waitForOrderStatus(org.api, orderId, 'COMPLETED')
     }, COMPLETION_WAIT_MS + 30_000)
 
     it('the integration acknowledged the result batch', async () => {
@@ -592,18 +592,11 @@ describe('zoetis full-stack (Zoetis mock)', () => {
     })
 
     it('Mongo events show the order and report lifecycle, including the result loop', async () => {
-      const events = expectOk<{
-        data: Array<{ seq: number, type: string, data?: { orderId?: string, reportId?: string } }>
-      }>(
-        await org.api.get('/events', { start_seq: 0, limit: 1000 }),
-        'list events',
-      )
-
-      /* Scope to this order/report: a cold run has just this one, but filter explicitly rather than
-       * assume the stream is ours alone (/events was once unscoped across tenants, dmi-api#339). */
-      const mine = events.data.filter(
-        (event) => event.data?.orderId === orderId || event.data?.reportId === reportId,
-      )
+      /* A FINAL report does not mean the result's events are written yet (src/poll.ts): wait for the
+       * two the result loop emits, then read the whole lifecycle from what came back. */
+      const mine = await waitForEvents(org.api, { orderId, reportId }, ['order:updated', 'report:updated'], {
+        afterSeq: seqBeforeSeed,
+      })
 
       expect(Array.from(new Set(mine.map((event) => event.type)))).toEqual(
         expect.arrayContaining(['order:created', 'order:updated', 'report:created', 'report:updated']),

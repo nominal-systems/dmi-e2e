@@ -1,7 +1,7 @@
 import { randomUUID } from 'crypto'
 import { ApiClient, expectOk } from '../src/api-client'
 import { env } from '../src/env'
-import { pollUntil } from '../src/poll'
+import { pollUntil, waitForEvents, waitForReportStatus } from '../src/poll'
 import { lookupRefCode } from '../src/refs'
 import { adminLogin, orderPayload, seedOrganization, SeededOrg } from '../src/seed'
 import { closePool, countOrdersForOrganization } from '../src/sql'
@@ -354,15 +354,9 @@ describe('antech-v3 full-stack (classic Antech mock)', () => {
     })
 
     it('a report with test results is readable over HTTP', async () => {
-      /* COMPLETED above came from the integration's order-results message; the report is filed by the
-       * results message it sends right after. Give that second message its moment rather than read
-       * the report in the gap between the two. */
-      await pollUntil(
-        async () => await org.api.get(`/orders/${orderId}/report`),
-        (r) => r.body?.status === 'FINAL',
-        30_000,
-        1_000,
-      )
+      /* COMPLETED above does not mean the report is filed: dmi-api handles the order's message and the
+       * report's independently (src/poll.ts). Wait for FINAL rather than read the report in between. */
+      await waitForReportStatus(org.api, orderId, 'FINAL', { timeoutMs: 30_000 })
       const report = expectOk<{
         id: string
         status: string
@@ -436,18 +430,11 @@ describe('antech-v3 full-stack (classic Antech mock)', () => {
     })
 
     it('Mongo events show the order and report lifecycle, including the result loop', async () => {
-      const events = expectOk<{
-        data: Array<{ seq: number, type: string, data?: { orderId?: string, reportId?: string } }>
-      }>(
-        await org.api.get('/events', { start_seq: 0, limit: 1000 }),
-        'list events',
-      )
-
-      /* Scope to this order/report: a cold run has just this one, but filter explicitly rather than
-       * assume the stream is ours alone (/events was once unscoped across tenants, dmi-api#339). */
-      const mine = events.data.filter(
-        (event) => event.data?.orderId === orderId || event.data?.reportId === reportId,
-      )
+      /* A FINAL report does not mean the result's events are written yet (src/poll.ts): wait for the
+       * two the result loop emits, then read the whole lifecycle from what came back. */
+      const mine = await waitForEvents(org.api, { orderId, reportId }, ['order:updated', 'report:updated'], {
+        afterSeq: seqBeforeSeed,
+      })
 
       expect(Array.from(new Set(mine.map((event) => event.type)))).toEqual(
         expect.arrayContaining(['order:created', 'order:updated', 'report:created', 'report:updated']),

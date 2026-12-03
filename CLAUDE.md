@@ -113,12 +113,10 @@ that reading is wrong, mock and integration agree on a fiction and the test is g
   assertion passes with the results channel severed outright. It has to wait on the report reaching
   `FINAL`. Ask of every completion assertion: **which channels can satisfy this, and is the one I
   mean the only one?**
-- **A `COMPLETED` order does not mean its report is filed, nor a `FINAL` report its event.** The
-  integration sends each results batch as two messages, and dmi-api handles them independently, in
-  no guaranteed order: one moves the order to `COMPLETED`, the other saves the report and only then
-  writes `report:updated` (retrying a throttled write after a second). So wait on each state you
-  read: after waiting for one, poll for the other rather than read it once. Reading the report once
-  after `COMPLETED` made the idexx loop flaky
+- **Wait for each state you read, with `src/poll.ts`'s helpers.** A COMPLETED order does not mean
+  its report is filed, nor a FINAL report its order or its event: dmi-api handles a result's two
+  messages independently. `waitForOrderStatus`, `waitForReportStatus` and `waitForEvents` wait and
+  then fail naming what they last saw; the comment above them says why
   ([dmi-e2e#54](https://github.com/nominal-systems/dmi-e2e/issues/54)).
 - **The idexx integration decides device inclusion from the provider catalogue.** It fetches
   `/ref/tests`, and an order with any `inHouse` code must carry a `devices` serial or it is refused

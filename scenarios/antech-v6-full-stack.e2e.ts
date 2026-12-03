@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'crypto'
 import { ApiClient, ApiResponse, expectOk } from '../src/api-client'
 import { appEnv, env } from '../src/env'
-import { pollUntil } from '../src/poll'
+import { pollUntil, waitForEvents, waitForOrderStatus } from '../src/poll'
 import { lookupRefCode } from '../src/refs'
 import { adminLogin, orderPayload, seedOrganization, SeededOrg } from '../src/seed'
 import { assertStackWhole, REDIS, restoreServices, serviceFaults, serviceLogs, waitForEveryServiceRunning, watchExits } from '../src/services'
@@ -1129,8 +1129,8 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       expect(report.body.status).toBe('FINAL')
       pocReportId = report.body.id
 
-      const order = await org.api.get(`/orders/${pocOrderId}`)
-      expect(order.body.status).toBe('COMPLETED')
+      /* Waited for, not read once: a FINAL report does not mean the order is saved yet (src/poll.ts). */
+      await waitForOrderStatus(org.api, pocOrderId, 'COMPLETED')
     }, COMPLETION_WAIT_MS + 30_000)
 
     it('the report carries the exact values, units, range bounds and interpretation codes', async () => {
@@ -1219,15 +1219,12 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
     }, 60_000)
 
     it('Mongo events show the order and report lifecycle, including the result loop', async () => {
-      const events = expectOk<{
-        data: Array<{ seq: number, type: string, data?: { orderId?: string, reportId?: string } }>
-      }>(await org.api.get('/events', { start_seq: 0, limit: 1000 }), 'list events')
-
-      /* Scope to this order/report explicitly: /events is not tenant-scoped (a known dmi-api
-       * finding), and this file places several orders. */
-      const mine = events.data.filter(
-        (event) => event.data?.orderId === pocOrderId || event.data?.reportId === pocReportId,
-      )
+      /* A FINAL report does not mean the result's events are written yet (src/poll.ts): wait for the
+       * two the result loop emits, then read the whole lifecycle from what came back. Scoped to this
+       * order and report, as this file places several orders. */
+      const mine = await waitForEvents(org.api, { orderId: pocOrderId, reportId: pocReportId }, ['order:updated', 'report:updated'], {
+        afterSeq: seqBeforeSeed,
+      })
 
       expect(Array.from(new Set(mine.map((event) => event.type)))).toEqual(
         expect.arrayContaining(['order:created', 'order:updated', 'report:created', 'report:updated']),
@@ -1619,8 +1616,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       )
       expect(report.body.status).toBe('FINAL')
 
-      const order = await org.api.get(`/orders/${draftOrderId}`)
-      expect(order.body.status).toBe('COMPLETED')
+      await waitForOrderStatus(org.api, draftOrderId, 'COMPLETED')
 
       /* SDMA carries a SINGLE-BOUND range in the `<n` form, which is a different branch of the
        * integration's range parser from the `low-high` form every other analyte here uses: it must
@@ -1748,8 +1744,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
 
       /* Still the results channel's, for the reason the test above gives: neither delivery puts the
        * acknowledged order back on the orders feed. */
-      const order = await org.api.get(`/orders/${partialOrderId}`)
-      expect(order.body.status).toBe('COMPLETED')
+      await waitForOrderStatus(org.api, partialOrderId, 'COMPLETED')
     }, COMPLETION_WAIT_MS + 30_000)
   })
 
@@ -2607,7 +2602,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       )
       expect(report.body.status).toBe('FINAL')
       resultReportId = report.body.id
-      expect((await org.api.get(`/orders/${resultOrderId}`)).body.status).toBe('COMPLETED')
+      await waitForOrderStatus(org.api, resultOrderId, 'COMPLETED')
 
       /* Delivered once and acknowledged once, with the redelivery still off: the mock's normal
        * acknowledge semantics, which is what makes everything after the switch a REdelivery. */
