@@ -339,7 +339,9 @@ export interface DmiApiScriptRun {
  * with the environment the app runs with (appEnv, plus `environment`): its own process against the
  * same database and broker, as an operator runs one beside a deployment. `onLine` sees each line of
  * its output as it arrives, so a test can act at a given point of the script's run. Killed after
- * `timeoutMs`. */
+ * `timeoutMs`, with every process under npm: npm runs the script in a process of its own, which
+ * killing npm alone would leave running, holding this process's pipes open, so that the run would
+ * not end until the script did. */
 export async function runDmiApiScript (
   script: string,
   args: string[],
@@ -352,6 +354,10 @@ export async function runDmiApiScript (
     env: { ...appEnv(), NO_COLOR: '1', ...options.environment },
     stdio: ['ignore', 'pipe', 'pipe'],
     shell: isWindows,
+    /* On POSIX npm leads a process group of its own, which the timeout kills whole. (So a Ctrl-C at
+     * the terminal, which signals the harness's group, no longer reaches the script either; the
+     * script ends on its own.) */
+    detached: !isWindows,
   })
   const output: string[] = []
   const reader = (stream: NodeJS.ReadableStream | null): void => {
@@ -371,7 +377,7 @@ export async function runDmiApiScript (
   }
   reader(child.stdout)
   reader(child.stderr)
-  const timer = setTimeout(() => child.kill('SIGKILL'), options.timeoutMs)
+  const timer = setTimeout(() => killTree(child), options.timeoutMs)
   return await new Promise<DmiApiScriptRun>((resolve, reject) => {
     child.once('error', (error) => {
       clearTimeout(timer)
@@ -382,4 +388,20 @@ export async function runDmiApiScript (
       resolve({ code, signal, output, ms: Date.now() - started })
     })
   })
+}
+
+/* Kills `child` and every process under it: on POSIX the process group it leads (it was spawned
+ * `detached`), on Windows its process tree, with taskkill. */
+function killTree (child: ChildProcess): void {
+  const pid = child.pid
+  if (pid == null) return
+  if (isWindows) {
+    spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore' }).on('error', () => child.kill('SIGKILL'))
+    return
+  }
+  try {
+    process.kill(-pid, 'SIGKILL')
+  } catch {
+    /* ESRCH: the whole group has exited already. */
+  }
 }
