@@ -1952,7 +1952,12 @@ describe('the loop outlives its broker, Redis and engine going away (service con
    * the one timeout the outage costs. Afterwards a lookup may time out once more, if it is published
    * before the engine's replicas are back on the broker, and then the overlapping pair is sent again
    * and both must be answered. Last, an order is placed (placeOrder asserts SUBMITTED, which is the
-   * engine's reply). Against dmi-api before #367 the pair after the restart loses the held lookup. */
+   * engine's reply). Against dmi-api before #367 the pair after the restart loses the held lookup.
+   *
+   * An answered lookup after the restart shows one replica back on the broker, not both, and a pair
+   * sent before the other is back goes to one replica alone: both answered, and not split by the
+   * hold. Such a pair is sent once more, by when the other replica is back (mqtt.js reconnects
+   * every second). A lost reply, what #367 fixed, is a 504, and a pair with one is never sent again. */
   it('a broker restart leaves the device and order round trips answering, at worst after one timeout (dmi-api#367)', async () => {
     const faults = serviceFaults()
     const lookup = async (): Promise<{ status: number, ms: number }> => {
@@ -1976,6 +1981,7 @@ describe('the loop outlives its broker, Redis and engine going away (service con
       return (await answers).sort((a, b) => a.ms - b.ms)
     }
 
+    const split = (pair: Array<{ status: number, ms: number }>): boolean => pair[1].ms >= holdMs && pair[0].ms < holdMs
     const before = await overlapping()
     console.log(`[idexx-scenario] overlapping lookups before the broker restart -> ${JSON.stringify(before)}`)
 
@@ -1990,14 +1996,16 @@ describe('the loop outlives its broker, Redis and engine going away (service con
      * back on the broker reaches nobody (they reconnect shortly after dmi-api does). */
     const after = [await lookup()]
     if (after[0].status !== 200) after.push(await lookup())
-    const overlappingAfter = await overlapping()
-    console.log(`[idexx-scenario] broker restart -> during ${JSON.stringify(duringOutage)}, after ${JSON.stringify(after)}, overlapping after ${JSON.stringify(overlappingAfter)}`)
+    const pairsAfter = [await overlapping()]
+    if (!split(pairsAfter[0]) && pairsAfter[0].every(({ status }) => status === 200)) pairsAfter.push(await overlapping())
+    const overlappingAfter = pairsAfter[pairsAfter.length - 1]
+    console.log(`[idexx-scenario] broker restart -> during ${JSON.stringify(duringOutage)}, after ${JSON.stringify(after)}, overlapping after ${JSON.stringify(pairsAfter)}`)
     await placeOrder()
 
-    expect({ before: before.map(({ status }) => status), held: before[1].ms >= holdMs && before[0].ms < holdMs }).toEqual({ before: [200, 200], held: true })
+    expect({ before: before.map(({ status }) => status), held: split(before) }).toEqual({ before: [200, 200], held: true })
     expect(duringOutage.status).toBe(504)
     expect(after.map(({ status }) => status)).toEqual(after.length === 1 ? [200] : [504, 200])
-    expect({ overlappingAfter: overlappingAfter.map(({ status }) => status), held: overlappingAfter[1].ms >= holdMs && overlappingAfter[0].ms < holdMs })
+    expect({ overlappingAfter: overlappingAfter.map(({ status }) => status), held: split(overlappingAfter) })
       .toEqual({ overlappingAfter: [200, 200], held: true })
   }, 120_000)
 
