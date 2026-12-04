@@ -1,5 +1,7 @@
 import { ApiClient } from '../src/api-client'
+import { compose } from '../src/containers'
 import { env } from '../src/env'
+import { MYSQL, serviceFaults } from '../src/services'
 
 /* Proves the harness can reach a real, fully-wired dmi-api: the app booted, all migrations
  * applied, and MySQL/Mongo/ActiveMQ are all reachable from it. If this fails, nothing else in the
@@ -12,6 +14,25 @@ describe('smoke', () => {
     /* Guard against a mis-set HARNESS_* pointing this suite, which writes freely, at someone's
      * dev stack. 'diagnostic-modality-integration' is the name dmi-api's .env.example ships. */
     expect(env.mysql.database).not.toBe('diagnostic-modality-integration')
+  })
+
+  /* A MySQL the harness did not start (HARNESS_MANAGE_CONTAINERS=0) is whoever's it is: not checked. */
+  const itOnTheHarnessContainers = env.manageContainers ? it : it.skip
+
+  /* nominal-systems/dmi-e2e#56: MySQL's data directory is in memory (docker-compose.yml). On a disk,
+   * dmi-api's migrations took 155 s of a run's setup and wrote 21.7 GB, for a database every run
+   * throws away. */
+  itOnTheHarnessContainers('keeps the harness database in memory', async () => {
+    const { stdout } = await compose(['exec', '-T', MYSQL, 'stat', '-f', '-c', '%T', '/var/lib/mysql'])
+    expect(stdout.trim()).toBe('tmpfs')
+  })
+
+  /* So a stop or a restart of it would empty the database under dmi-api: the service controls refuse
+   * both, naming why, before they touch anything. */
+  itOnTheHarnessContainers('the service controls refuse to stop or restart MySQL', async () => {
+    const faults = serviceFaults()
+    await expect(faults.stop(MYSQL)).rejects.toThrow('refusing to stop mysql: its data directory is in memory')
+    await expect(faults.restart(MYSQL)).rejects.toThrow('refusing to restart mysql: its data directory is in memory')
   })
 
   it('GET /health reports every dependency up', async () => {
