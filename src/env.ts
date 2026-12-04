@@ -62,6 +62,9 @@ export interface HarnessEnv {
   mysql: MysqlEnv
   mongoUri: string
   activemq: { hostname: string, port: number }
+  /* Redis's published host port (full-stack only: the fast suite starts no Redis). The engines reach
+   * it over the compose network; the harness only asks it whether it answers (src/services.ts). */
+  redis: { hostname: string, port: number }
   /* HARNESS_FULL_STACK=1 selects a full-system suite: dmi-api under a normal NODE_ENV against a real
    * provider loop (redis + a provider mock + its integration), instead of the default fast suite
    * (NODE_ENV=seed, dmi-api alone). */
@@ -402,6 +405,10 @@ export const env: HarnessEnv = {
     hostname: str('HARNESS_ACTIVEMQ_HOST', host),
     port: port('HARNESS_ACTIVEMQ_PORT'),
   },
+  redis: {
+    hostname: host,
+    port: port('HARNESS_REDIS_PORT'),
+  },
   fullStack,
   stack,
   suite: suiteName(fullStack, stack),
@@ -544,5 +551,11 @@ export function appEnv (): NodeJS.ProcessEnv {
     /* Fast mode: the engine is absent; fail fast. Full-stack: a real engine RPC round-trips, so
      * allow ~10s (still well under the 90s default) before giving up on it. */
     ENGINE_RESPONSE_TIMEOUT: fullStack ? '10000' : '2000',
+    /* dmi-api's own defaults (src/config/configuration.ts), set here so that a .env in the checkout
+     * (.env.example has SHUTDOWN_DELAY_MS=0) cannot change them unseen: the dmi-api#399 test reads
+     * them from this environment to check that its hold can show the drain. One set in the harness's
+     * own environment still wins, and that test then sees it. */
+    SHUTDOWN_DELAY_MS: str('SHUTDOWN_DELAY_MS', '4000'),
+    SHUTDOWN_TIMEOUT_MS: str('SHUTDOWN_TIMEOUT_MS', '10000'),
   }
 }
