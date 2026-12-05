@@ -599,8 +599,10 @@ describe('zoetis full-stack (Zoetis mock)', () => {
 
     it('Mongo events show the order and report lifecycle, including the result loop', async () => {
       /* A FINAL report does not mean the result's events are written yet (src/poll.ts): wait for the
-       * two the result loop emits, then read the whole lifecycle from what came back. */
-      const mine = await waitForEvents(org.api, { orderId, reportId }, ['order:updated', 'report:updated'], {
+       * two the result loop emits, then read the whole lifecycle from what came back. The
+       * order:updated waited for is the one that moves the order to COMPLETED, which only the seeded
+       * result brings about. */
+      const mine = await waitForEvents(org.api, { orderId, reportId }, [{ type: 'order:updated', status: 'COMPLETED' }, 'report:updated'], {
         afterSeq: seqBeforeSeed,
       })
 

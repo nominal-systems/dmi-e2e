@@ -370,8 +370,10 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
 
     it('Mongo events show the order and report lifecycle', async () => {
       /* A FINAL report does not mean its report:updated is written yet (src/poll.ts), so wait for the
-       * whole lifecycle rather than read the stream once. */
-      const lifecycle = ['order:created', 'order:updated', 'report:created', 'report:updated']
+       * whole lifecycle rather than read the stream once. The order:updated waited for is the one that
+       * moves the order to COMPLETED: placing the order writes an order:updated too, so a bare
+       * `order:updated` would hold before any result exists. */
+      const lifecycle = ['order:created', { type: 'order:updated', status: 'COMPLETED' }, 'report:created', 'report:updated']
       const events = await waitForEvents(org.api, { orderId, reportId }, lifecycle)
 
       expect([...new Set(events.map((event) => event.type))]).toEqual(

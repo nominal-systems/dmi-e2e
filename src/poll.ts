@@ -114,8 +114,11 @@ export async function waitForEvents (
       'list events',
     )
     /* One page holds the organization's whole stream, as long as it is a fresh one. Past a page, an
-     * event this wait needs could be on another page and look as if it never came: refuse instead. */
-    if (stream.total > stream.data.length) {
+     * event this wait needs could be on another page and look as if it never came: refuse instead.
+     * Compared with the page, not with the rows returned: dmi-api counts the events and fetches them
+     * in two reads at once, so an event written between the two makes `total` one more than the rows
+     * of a stream far below a page. */
+    if (stream.total > EVENTS_PAGE) {
       throw new Error(`the organization has ${stream.total} events, more than one ${EVENTS_PAGE}-event page; waitForEvents reads one`)
     }
     return stream.data.filter((event) =>
