@@ -57,7 +57,11 @@ That does the whole thing from a clean state:
 
 1. Take the run's slot (slot 0 unless you ask for another — see "Parallel runs" below), then
    `docker compose up -d` — MySQL 8, Mongo 4, ActiveMQ (this repo's `docker-compose.yml`). Mongo
-   runs with test commands on, so that a scenario can arm a failpoint in it (see "Layout").
+   runs with test commands on, so that a scenario can arm a failpoint in it (see "Layout"). MySQL
+   keeps its data directory in memory (`tmpfs`, about 250 MB): the database lives for one run, and on
+   a disk MySQL syncs its logs at every commit, which made the migrations below (some 57,000
+   reference rows, each committed on its own) take minutes and write gigabytes
+   (nominal-systems/dmi-e2e#56).
 2. Poll until all three accept connections. No fixed sleeps.
 3. `npm run migration:run` in the dmi-api checkout, against the harness database. This also
    regression-tests that dmi-api's migrations produce a working schema from empty.
@@ -907,6 +911,9 @@ expect(paused.containers).toEqual([`${env.composeProject}-redis-1`])
   anything: `refusing to pause redis: with HARNESS_MANAGE_CONTAINERS=0 the stack is not the harness's
   to stop (it did not start it)`. `stopDmiApi` refuses the same way with `HARNESS_MANAGE_APP=0`. A
   test that faults a service therefore fails at its first control, naming the variable.
+- **MySQL can be paused, not stopped.** Its data directory is in memory (see the setup steps), so a
+  stopped or restarted MySQL would come back with no database under dmi-api: `stop` and `restart`
+  refuse it with `refusing to stop mysql: its data directory is in memory …`. A pause keeps the data.
 - **Nothing stays down.** Each fault is entered in a ledger before it is made (`disrupted()` lists
   it: service, fault, containers, since when, by which test), and leaves it only once its service
   answers again. `restoreServices()` undoes every entry (after the command making it, if that is

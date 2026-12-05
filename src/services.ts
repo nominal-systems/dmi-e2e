@@ -41,6 +41,10 @@ import { stacks } from './stacks'
  * MQTT broker" in the README). */
 export const BROKER = 'activemq'
 export const REDIS = 'redis'
+/* MySQL keeps its data directory in memory (docker-compose.yml, nominal-systems/dmi-e2e#56): a
+ * stopped or restarted container comes back with no database, and dmi-api with no schema under it.
+ * So it can be paused, which keeps the data, but stopService and restartService refuse it. */
+export const MYSQL = 'mysql'
 /* dmi-api is no compose service, it runs on the host (src/dmi-api.ts), but the ledger holds it like
  * one: stopped with a signal, and restored by starting it again from the run's build. */
 export const DMI_API = 'dmi-api'
@@ -184,6 +188,14 @@ function requireManagedContainers (what: string): void {
   }
 }
 
+/* See MYSQL: its data is in memory, so a stop or a restart would empty the harness database. Asked
+ * after requireManagedContainers: a MySQL the harness did not start is not the one in memory. */
+function refuseToEmptyMysql (service: string, action: 'stop' | 'restart'): void {
+  if (service === MYSQL) {
+    throw new Error(`refusing to ${action} ${MYSQL}: its data directory is in memory (docker-compose.yml), so it would come back with no database. Pause it instead.`)
+  }
+}
+
 /* Called just before a fault is made, with the generation it was begun in: one begun before
  * restoreServices() ran, by a test body jest has since abandoned, must not land on the stack that
  * was handed to the next test. */
@@ -224,6 +236,7 @@ async function make (entry: Disruption, command: Promise<unknown>): Promise<void
 export async function stopService (service: string, test = currentTest()): Promise<Disruption> {
   const opened = generation
   requireManagedContainers(`stop ${service}`)
+  refuseToEmptyMysql(service, 'stop')
   await knownService(service)
   const command = ['stop', service]
   const containers = await composeTargets(command)
@@ -262,6 +275,7 @@ export async function pauseService (service: string, options: { replica?: number
 export async function restartService (service: string, stopTimeoutS = 10, test = currentTest()): Promise<string[]> {
   const opened = generation
   requireManagedContainers(`restart ${service}`)
+  refuseToEmptyMysql(service, 'restart')
   await knownService(service)
   const command = ['restart', '-t', String(stopTimeoutS), service]
   const containers = await composeTargets(command)
@@ -507,7 +521,7 @@ async function waitForServiceReady (service: string, timeoutMs = 60_000): Promis
     } else if (service === BROKER) {
       /* A publish nobody receives, from inside the container: it succeeds once mosquitto takes MQTT. */
       await compose(['exec', '-T', BROKER, 'mosquitto_pub', '-h', '127.0.0.1', '-t', 'dmi-e2e/readiness', '-n'])
-    } else if (service === 'mysql') {
+    } else if (service === MYSQL) {
       await waitForMysql(5_000)
     } else if (service === stacks[env.stack].mock.label) {
       await waitForHttpOk(`${mockBaseUrlFor(env.stack)}/status`, service, 5_000)
