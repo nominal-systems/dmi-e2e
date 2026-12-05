@@ -1,7 +1,7 @@
 import { randomUUID } from 'crypto'
 import { ApiClient, expectOk } from '../src/api-client'
 import { env } from '../src/env'
-import { pollUntil } from '../src/poll'
+import { FOLLOWING_STATE_WAIT_MS, pollUntil, waitForOrderStatus } from '../src/poll'
 import { lookupRefCode } from '../src/refs'
 import { adminLogin, orderPayload, seedOrganization, SeededOrg } from '../src/seed'
 import { closePool, query } from '../src/sql'
@@ -1143,8 +1143,10 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
        * previous test and this mock does not model re-notification, faithfully — the vendor's
        * behaviour there was never observed), but that is a weaker claim than the one that holds
        * unconditionally: dmi-api sets a report FINAL in exactly ONE place, on the `external_results`
-       * path. So FINAL is the results channel's, full stop, and the order's COMPLETED is read after
-       * it rather than waited on. */
+       * path. So FINAL is the results channel's, full stop, and the order's COMPLETED is waited for
+       * after it, not instead of it. Waited for, not read once: dmi-api handles the order's message
+       * and the report's independently, so a FINAL report does not mean the order is saved yet
+       * (src/poll.ts). */
       const report = await pollUntil(
         async () => await org.api.get(`/orders/${activationOrderId}/report`),
         (response) => response.body?.status === 'FINAL',
@@ -1154,8 +1156,7 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
       expect(report.body.status).toBe('FINAL')
       activationReportId = report.body.id
 
-      const order = await org.api.get(`/orders/${activationOrderId}`)
-      expect(order.body.status).toBe('COMPLETED')
+      await waitForOrderStatus(org.api, activationOrderId, 'COMPLETED')
     }, COMPLETION_WAIT_MS + 30_000)
 
     it('the report carries the exact panels, codes, names, values, units and notes', async () => {
@@ -2001,11 +2002,17 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
       }
 
       /* Both acknowledged, so the feed really drained rather than the reports arriving by some
-       * other route. */
-      const sets = expectOk<{ resultSets: Array<{ kitCode: string, acknowledged: boolean }> }>(
-        await mock.get('/__control__/result-sets'),
-        'read the mock result sets after the batch recovered',
-      ).resultSets
+       * other route. Polled, as above: the engine acknowledges just after emitting, which does not
+       * order the acknowledgement before the report turning FINAL. */
+      const sets = await pollUntil(
+        async () => expectOk<{ resultSets: Array<{ kitCode: string, acknowledged: boolean }> }>(
+          await mock.get('/__control__/result-sets'),
+          'read the mock result sets after the batch recovered',
+        ).resultSets,
+        (resultSets) => [KIT_BATCH_HEALTHY, KIT_BATCH_PDF_FAILS].every((kitCode) => resultSets.find((set) => set.kitCode === kitCode)?.acknowledged === true),
+        FOLLOWING_STATE_WAIT_MS,
+        1_000,
+      )
       expect(sets.find((set) => set.kitCode === KIT_BATCH_HEALTHY)?.acknowledged).toBe(true)
       expect(sets.find((set) => set.kitCode === KIT_BATCH_PDF_FAILS)?.acknowledged).toBe(true)
     }, COMPLETION_WAIT_MS + 60_000)
@@ -2297,8 +2304,7 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
       expect(attachments.map((attachment) => attachment.contentType)).toEqual(['application/pdf'])
       expect(Buffer.from(attachments[0].data, 'base64').subarray(0, 8).toString('latin1')).toBe('%PDF-1.7')
 
-      const order = await org.api.get(`/orders/${pendingOrderId}`)
-      expect({ label, status: order.body.status }).toEqual({ label, status: 'COMPLETED' })
+      await waitForOrderStatus(org.api, pendingOrderId, 'COMPLETED', { label })
 
       /* The ack follows the emit, so it is waited for; then several more polls, so "once" means
        * "and not again". */

@@ -3,7 +3,7 @@ import { ApiClient, ApiResponse, expectOk } from '../src/api-client'
 import { appPortInUse, DmiApiScriptRun, runDmiApiScript, runningDmiApi } from '../src/dmi-api'
 import { appEnv, env } from '../src/env'
 import { clearFailPoints, closeMongo, failInserts } from '../src/mongo'
-import { pollUntil } from '../src/poll'
+import { pollUntil, waitForEvents, waitForReportStatus } from '../src/poll'
 import { lookupRefCode } from '../src/refs'
 import { adminLogin, orderPayload, OrderPayloadOverrides, seedOrganization, SeededOrg } from '../src/seed'
 import {
@@ -311,6 +311,10 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
     }, 100_000)
 
     it('a report with test results is readable over HTTP', async () => {
+      /* COMPLETED above does not mean the report is filed: dmi-api handles the order's message and the
+       * report's independently (src/poll.ts). Read in between, the report was still REGISTERED
+       * (dmi-e2e#54), so wait for FINAL; the read below then has it. */
+      await waitForReportStatus(org.api, orderId, 'FINAL')
       const report = expectOk<{
         id: string
         status: string
@@ -365,20 +369,14 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
     })
 
     it('Mongo events show the order and report lifecycle', async () => {
-      const events = expectOk<{ data: Array<{ type: string, data?: { orderId?: string, reportId?: string } }> }>(
-        await org.api.get('/events', { start_seq: 0, limit: 1000 }),
-        'list events',
-      )
+      /* A FINAL report does not mean its report:updated is written yet (src/poll.ts), so wait for the
+       * whole lifecycle rather than read the stream once. The order:updated waited for is the one that
+       * moves the order to COMPLETED: placing the order writes an order:updated too, so a bare
+       * `order:updated` would hold before any result exists. */
+      const lifecycle = ['order:created', { type: 'order:updated', status: 'COMPLETED' }, 'report:created', 'report:updated']
+      const events = await waitForEvents(org.api, { orderId, reportId }, lifecycle)
 
-      /* Scope to this order/report: a cold run has just this one, but filter explicitly rather than
-       * assume the stream is ours alone (/events was once unscoped across tenants, dmi-api#339). */
-      const types = new Set(
-        events.data
-          .filter((event) => event.data?.orderId === orderId || event.data?.reportId === reportId)
-          .map((event) => event.type),
-      )
-
-      expect(Array.from(types)).toEqual(
+      expect([...new Set(events.map((event) => event.type))]).toEqual(
         expect.arrayContaining(['order:created', 'order:updated', 'report:created', 'report:updated']),
       )
     })

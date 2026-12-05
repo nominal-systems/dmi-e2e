@@ -1115,7 +1115,7 @@ src/
   antech-v6-mock/server.js    the antech-v6 mock provider (zero-dependency Node HTTP server)
   wisdom-panel-mock/server.js the wisdom-panel mock provider (zero-dependency Node HTTP server)
   published-common/           the build context DMI_ENGINE_COMMON_DIR defaults to: "no checkout"
-  poll.ts                     pollUntil, shared by the full-system scenarios
+  poll.ts                     pollUntil, and the order/report/event waits the full-system scenarios share
   report/summary-reporter.js  jest reporter: writes reports/<suite>/summary.json when the run ends
   report/report.ts            run.json at setup, the run index, publishing to the nginx directory
   report/publish.ts           `npm run report:publish`

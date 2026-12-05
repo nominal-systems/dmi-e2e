@@ -1,6 +1,6 @@
 import { ApiClient, expectOk } from '../src/api-client'
 import { env } from '../src/env'
-import { pollUntil } from '../src/poll'
+import { FOLLOWING_STATE_WAIT_MS, pollUntil, waitForEvents, waitForOrderStatus } from '../src/poll'
 import { lookupRefCode } from '../src/refs'
 import { adminLogin, orderPayload, seedOrganization, SeededOrg } from '../src/seed'
 import { closePool } from '../src/sql'
@@ -434,8 +434,9 @@ describe('zoetis full-stack (Zoetis mock)', () => {
        * the results channel, i.e. only if `PracticeRef == externalId` reconciliation actually
        * happened — which is the claim this loop rests on.
        *
-       * The order status is still asserted, after the wait: it is a real part of the loop closing,
-       * just not the part that proves reconciliation. */
+       * The order status is still asserted, after the wait and through a wait of its own: it is a real
+       * part of the loop closing, just not the part that proves reconciliation, and a FINAL report
+       * does not mean the order is saved yet (src/poll.ts). */
       const report = await pollUntil(
         async () => await org.api.get(`/orders/${orderId}/report`),
         (r) => r.body?.status === 'FINAL',
@@ -445,21 +446,26 @@ describe('zoetis full-stack (Zoetis mock)', () => {
 
       expect(report.body.status).toBe('FINAL')
 
-      const order = await org.api.get(`/orders/${orderId}`)
-      expect(order.body.status).toBe('COMPLETED')
+      await waitForOrderStatus(org.api, orderId, 'COMPLETED')
     }, COMPLETION_WAIT_MS + 30_000)
 
     it('the integration acknowledged the result batch', async () => {
       /* The results processor acks by client_order_id after emitting. Asserting it proves the poll
        * ran to completion rather than dying midway — worth checking explicitly because a failing
        * zoetis poll is silent (the processor catches and logs), so a half-finished poll would
-       * otherwise look identical to a healthy one. */
-      const received = expectOk<{ resultAcknowledged: boolean }>(
-        await mock.get(`/__control__/orders/${requisitionId}`),
-        'read order from mock control plane',
+       * otherwise look identical to a healthy one. Polled, not read once: the processor acknowledges
+       * after it emits, so a FINAL report does not mean the acknowledgement has reached the mock yet. */
+      const received = await pollUntil(
+        async () => expectOk<{ resultAcknowledged: boolean }>(
+          await mock.get(`/__control__/orders/${requisitionId}`),
+          'read order from mock control plane',
+        ),
+        (order) => order.resultAcknowledged,
+        FOLLOWING_STATE_WAIT_MS,
+        1_000,
       )
 
-      expect(received.resultAcknowledged).toBe(true)
+      expect({ resultAcknowledgedAfterWaiting: received.resultAcknowledged }).toEqual({ resultAcknowledgedAfterWaiting: true })
     })
 
     it('the integration acknowledged the order itself, via the link href the mock advertised', async () => {
@@ -592,18 +598,13 @@ describe('zoetis full-stack (Zoetis mock)', () => {
     })
 
     it('Mongo events show the order and report lifecycle, including the result loop', async () => {
-      const events = expectOk<{
-        data: Array<{ seq: number, type: string, data?: { orderId?: string, reportId?: string } }>
-      }>(
-        await org.api.get('/events', { start_seq: 0, limit: 1000 }),
-        'list events',
-      )
-
-      /* Scope to this order/report: a cold run has just this one, but filter explicitly rather than
-       * assume the stream is ours alone (/events was once unscoped across tenants, dmi-api#339). */
-      const mine = events.data.filter(
-        (event) => event.data?.orderId === orderId || event.data?.reportId === reportId,
-      )
+      /* A FINAL report does not mean the result's events are written yet (src/poll.ts): wait for the
+       * two the result loop emits, then read the whole lifecycle from what came back. The
+       * order:updated waited for is the one that moves the order to COMPLETED, which only the seeded
+       * result brings about. */
+      const mine = await waitForEvents(org.api, { orderId, reportId }, [{ type: 'order:updated', status: 'COMPLETED' }, 'report:updated'], {
+        afterSeq: seqBeforeSeed,
+      })
 
       expect(Array.from(new Set(mine.map((event) => event.type)))).toEqual(
         expect.arrayContaining(['order:created', 'order:updated', 'report:created', 'report:updated']),
@@ -897,9 +898,16 @@ describe('zoetis full-stack (Zoetis mock)', () => {
       /* Asserted, not assumed: both orders completing is equally true of two separate one-document
        * batches, which would leave the array path just as untested as before. The high-water mark is
        * the only thing that distinguishes the two. */
-      const feeds = expectOk<{ maxLabReportsInOneBatch: number, maxDistinctOrdersInOneAck: number }>(
-        await mock.get('/__control__/feeds'),
-        'read the mock feed high-water marks',
+      /* Polled until the batch's acknowledgement is in: the processor acknowledges after it emits, so
+       * both reports FINAL does not mean the mock has seen the acknowledgement yet. */
+      const feeds = await pollUntil(
+        async () => expectOk<{ maxLabReportsInOneBatch: number, maxDistinctOrdersInOneAck: number }>(
+          await mock.get('/__control__/feeds'),
+          'read the mock feed high-water marks',
+        ),
+        (marks) => marks.maxDistinctOrdersInOneAck >= 2,
+        FOLLOWING_STATE_WAIT_MS,
+        1_000,
       )
       expect(feeds.maxLabReportsInOneBatch).toBeGreaterThanOrEqual(2)
 
