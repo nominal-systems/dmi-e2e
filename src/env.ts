@@ -478,8 +478,9 @@ export const env: HarnessEnv = {
     appReadyMs: int('HARNESS_APP_READY_MS', 180_000),
     requestMs: int('HARNESS_REQUEST_MS', 30_000),
     /* dmi-api ships large data migrations (breed/ref tables, some 57,000 rows, each its own commit).
-     * On the harness's MySQL, in memory, they take seconds; on a MySQL you bring yourself on a disk
-     * (HARNESS_MANAGE_CONTAINERS=0) they can take minutes. Generous by default. */
+     * The harness runs them only on the MySQL it starts (with HARNESS_MANAGE_CONTAINERS=0 the schema
+     * is yours, and nothing waits on this), which keeps its data in memory: seconds. On a disk they
+     * took minutes (docker-compose.yml). Generous by default. */
     migrationsMs: int('HARNESS_MIGRATIONS_MS', 900_000),
   },
 }

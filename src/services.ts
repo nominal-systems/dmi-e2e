@@ -43,8 +43,11 @@ export const BROKER = 'activemq'
 export const REDIS = 'redis'
 /* MySQL keeps its data directory in memory (docker-compose.yml, nominal-systems/dmi-e2e#56): a
  * stopped or restarted container comes back with no database, and dmi-api with no schema under it.
- * So it can be paused, which keeps the data, but stopService and restartService refuse it. */
+ * So it can be paused, which keeps the data, but stopService and restartService refuse it, for as
+ * long as its container has the tmpfs (refuseToEmptyMysql). */
 export const MYSQL = 'mysql'
+/* Where the mysql image keeps its data. */
+const MYSQL_DATA_DIR = '/var/lib/mysql'
 /* dmi-api is no compose service, it runs on the host (src/dmi-api.ts), but the ledger holds it like
  * one: stopped with a signal, and restored by starting it again from the run's build. */
 export const DMI_API = 'dmi-api'
@@ -188,11 +191,26 @@ function requireManagedContainers (what: string): void {
   }
 }
 
-/* See MYSQL: its data is in memory, so a stop or a restart would empty the harness database. Asked
- * after requireManagedContainers: a MySQL the harness did not start is not the one in memory. */
-function refuseToEmptyMysql (service: string, action: 'stop' | 'restart'): void {
-  if (service === MYSQL) {
-    throw new Error(`refusing to ${action} ${MYSQL}: its data directory is in memory (docker-compose.yml), so it would come back with no database. Pause it instead.`)
+/* Whether a container has a tmpfs mounted at `dir`: compose's `tmpfs:` puts it in HostConfig.Tmpfs, a
+ * `type: tmpfs` volume in HostConfig.Mounts. */
+async function tmpfsAt (container: ComposeContainer, dir: string): Promise<boolean> {
+  const { stdout } = await promisify(execFile)('docker', ['inspect', '--format', '{{json .HostConfig}}', container.id])
+  const hostConfig = JSON.parse(stdout) as { Tmpfs?: Record<string, string> | null, Mounts?: Array<{ Type?: string, Target?: string }> | null }
+  return Object.keys(hostConfig.Tmpfs ?? {}).includes(dir) ||
+    (hostConfig.Mounts ?? []).some((mount) => mount.Type === 'tmpfs' && mount.Target === dir)
+}
+
+/* See MYSQL: with its data directory in memory, a stop or a restart would empty the harness
+ * database. Each container is asked, not docker-compose.yml's text, so the refusal holds exactly
+ * while the data is in memory: put back on a disk, MySQL stops and restarts like any other service.
+ * Asked after requireManagedContainers: a MySQL the harness did not start is not the harness's to
+ * stop at all. */
+async function refuseToEmptyMysql (service: string, containers: ComposeContainer[], action: 'stop' | 'restart'): Promise<void> {
+  if (service !== MYSQL) return
+  for (const container of containers) {
+    if (await tmpfsAt(container, MYSQL_DATA_DIR)) {
+      throw new Error(`refusing to ${action} ${MYSQL}: its data directory is in memory (a tmpfs at ${MYSQL_DATA_DIR} in ${container.name}), so it would come back with no database. Pause it instead.`)
+    }
   }
 }
 
@@ -236,8 +254,7 @@ async function make (entry: Disruption, command: Promise<unknown>): Promise<void
 export async function stopService (service: string, test = currentTest()): Promise<Disruption> {
   const opened = generation
   requireManagedContainers(`stop ${service}`)
-  refuseToEmptyMysql(service, 'stop')
-  await knownService(service)
+  await refuseToEmptyMysql(service, await knownService(service), 'stop')
   const command = ['stop', service]
   const containers = await composeTargets(command)
   const entry = enter({ service, fault: 'stopped', containers }, test, opened)
@@ -275,8 +292,7 @@ export async function pauseService (service: string, options: { replica?: number
 export async function restartService (service: string, stopTimeoutS = 10, test = currentTest()): Promise<string[]> {
   const opened = generation
   requireManagedContainers(`restart ${service}`)
-  refuseToEmptyMysql(service, 'restart')
-  await knownService(service)
+  await refuseToEmptyMysql(service, await knownService(service), 'restart')
   const command = ['restart', '-t', String(stopTimeoutS), service]
   const containers = await composeTargets(command)
   stillCurrent(opened, `restart ${service}`, test)

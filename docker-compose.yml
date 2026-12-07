@@ -53,7 +53,8 @@ services:
     # about 250 MB of memory per running stack: the data directory, which stays at that size through
     # a whole loop, 100 MB of it the redo log MySQL allocates up front (no size cap: tmpfs's default
     # is half the host's memory). A stopped or restarted container comes back empty, so
-    # src/services.ts refuses to stop or restart MySQL; pausing it keeps the data.
+    # src/services.ts refuses to stop or restart a MySQL whose container has this tmpfs; pausing it
+    # keeps the data.
     tmpfs:
       - /var/lib/mysql
 

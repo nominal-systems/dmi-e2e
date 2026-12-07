@@ -913,7 +913,9 @@ expect(paused.containers).toEqual([`${env.composeProject}-redis-1`])
   test that faults a service therefore fails at its first control, naming the variable.
 - **MySQL can be paused, not stopped.** Its data directory is in memory (see the setup steps), so a
   stopped or restarted MySQL would come back with no database under dmi-api: `stop` and `restart`
-  refuse it with `refusing to stop mysql: its data directory is in memory …`. A pause keeps the data.
+  refuse it with `refusing to stop mysql: its data directory is in memory …`. They ask MySQL's
+  container (`docker inspect`), so the refusal lasts exactly as long as the `tmpfs`. A pause keeps
+  the data.
 - **Nothing stays down.** Each fault is entered in a ledger before it is made (`disrupted()` lists
   it: service, fault, containers, since when, by which test), and leaves it only once its service
   answers again. `restoreServices()` undoes every entry (after the command making it, if that is
