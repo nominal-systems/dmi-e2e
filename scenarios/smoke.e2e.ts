@@ -1,5 +1,6 @@
 import { ApiClient } from '../src/api-client'
 import { env } from '../src/env'
+import { MYSQL, restoreServices, serviceFaults } from '../src/services'
 
 /* Proves the harness can reach a real, fully-wired dmi-api: the app booted, all migrations
  * applied, and MySQL/Mongo/ActiveMQ are all reachable from it. If this fails, nothing else in the
@@ -12,6 +13,24 @@ describe('smoke', () => {
     /* Guard against a mis-set HARNESS_* pointing this suite, which writes freely, at someone's
      * dev stack. 'diagnostic-modality-integration' is the name dmi-api's .env.example ships. */
     expect(env.mysql.database).not.toBe('diagnostic-modality-integration')
+  })
+
+  /* A MySQL the harness did not start (HARNESS_MANAGE_CONTAINERS=0) is whoever's it is: not checked. */
+  const itOnTheHarnessContainers = env.manageContainers ? it : it.skip
+
+  /* MySQL's data directory is in memory (docker-compose.yml, nominal-systems/dmi-e2e#56), so a stop
+   * or a restart of it would empty the database under dmi-api: the service controls refuse both,
+   * naming why, before they touch anything. They ask MySQL's container, so with its data back on a
+   * disk they stop it instead, and this test fails: then it goes, with the tmpfs. The restore starts
+   * such a MySQL again, for the tests after this one. */
+  itOnTheHarnessContainers('the service controls refuse to stop or restart MySQL', async () => {
+    const faults = serviceFaults()
+    try {
+      await expect(faults.stop(MYSQL)).rejects.toThrow('refusing to stop mysql: its data directory is in memory (a tmpfs at /var/lib/mysql')
+      await expect(faults.restart(MYSQL)).rejects.toThrow('refusing to restart mysql: its data directory is in memory (a tmpfs at /var/lib/mysql')
+    } finally {
+      await restoreServices()
+    }
   })
 
   it('GET /health reports every dependency up', async () => {

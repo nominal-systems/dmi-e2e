@@ -46,8 +46,17 @@ services:
       MYSQL_DATABASE: ${HARNESS_MYSQL_DATABASE:-dmi_harness}
     ports:
       - '${HARNESS_MYSQL_PORT:-3307}:3306'
-    volumes:
-      - mysql-data:/var/lib/mysql
+    # The data directory lives in memory (nominal-systems/dmi-e2e#56). The database is thrown away at
+    # the end of every run (`down -v`). On a disk, MySQL syncs its logs at every commit, and dmi-api's
+    # data migrations insert some 57,000 reference rows, each committed on its own: they took 155 s
+    # and wrote 21.7 GB to an NVMe under btrfs. Here they take about 7 s and write nothing. It costs
+    # about 250 MB of memory per running stack: the data directory, which stays at that size through
+    # a whole loop, 100 MB of it the redo log MySQL allocates up front (no size cap: tmpfs's default
+    # is half the host's memory). A stopped or restarted container comes back empty, so
+    # src/services.ts refuses to stop or restart a MySQL whose container has this tmpfs; pausing it
+    # keeps the data.
+    tmpfs:
+      - /var/lib/mysql
 
   # Test commands on, for scenarios/event-store-throttling.e2e.ts and the idexx loop's dmi-api#371 test:
   # both arm the `failCommand` failpoint (src/mongo.ts) so that dmi-api's event writes fail with code
@@ -511,5 +520,4 @@ services:
       - zoetis-mock
 
 volumes:
-  mysql-data:
   mongo-data:

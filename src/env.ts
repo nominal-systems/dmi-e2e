@@ -477,8 +477,10 @@ export const env: HarnessEnv = {
     depsReadyMs: int('HARNESS_DEPS_READY_MS', 180_000),
     appReadyMs: int('HARNESS_APP_READY_MS', 180_000),
     requestMs: int('HARNESS_REQUEST_MS', 30_000),
-    /* Cold-start migrations are slow: dmi-api ships large data migrations (breed/ref tables,
-     * hundreds of thousands of rows) that TypeORM logs line by line. Generous by default. */
+    /* dmi-api ships large data migrations (breed/ref tables, some 57,000 rows, each its own commit).
+     * The harness runs them only on the MySQL it starts (with HARNESS_MANAGE_CONTAINERS=0 the schema
+     * is yours, and nothing waits on this), which keeps its data in memory: seconds. On a disk they
+     * took minutes (docker-compose.yml). Generous by default. */
     migrationsMs: int('HARNESS_MIGRATIONS_MS', 900_000),
   },
 }
