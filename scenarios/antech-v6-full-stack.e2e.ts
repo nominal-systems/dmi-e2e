@@ -3344,7 +3344,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       })
     })
 
-    it.failing('a provider error on the status poll is recorded in the audit trail', async () => {
+    tripwire('dmi-engine-common#29', 'a provider error on the status poll is recorded in the audit trail', async () => {
       /* EXPECTED: when Antech answers a status poll with an error, the failure is stored as an
        * external request with that status, so an operator can see what the provider said. ACTUAL:
        * no record appears at all.
@@ -3353,8 +3353,10 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
        * guard, and the handler dereferences `body.LabOrders` / `body.LabResults` — keys an error
        * body does not have. It throws a TypeError before emitting anything, so the provider's own
        * explanation is discarded and the audit record is never written. The success path is safe
-       * because the endpoint always returns both keys. Reported in a comment on
-       * nominal-systems/dmi-engine-common#29, whose shared interceptor owns the rejection path.
+       * because the endpoint always returns both keys. The shared interceptor owns the rejection
+       * path: nominal-systems/dmi-engine-common#33 fixed it on that repo's `main`, and
+       * nominal-systems/dmi-engine-common#29 stays open until dmi-engine runs a release with the
+       * fix. This test fires then.
        *
        * Scoped to GetStatus specifically: placement rejections elsewhere in this file DO produce
        * 4xx audit records (their accession-id extraction is guarded), so an unscoped "is there a

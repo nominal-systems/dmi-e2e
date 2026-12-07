@@ -2470,7 +2470,7 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
       expect(codes).not.toContain('ideal_weight_result')
     }, 30_000)
 
-    it.failing('a provider error on the orders poll is recorded in the audit trail', async () => {
+    tripwire('dmi-engine-common#29', 'a provider error on the orders poll is recorded in the audit trail', async () => {
       /* EXPECTED: when the provider answers a poll with an error, the failure is stored as an
        * external request with that status, so an operator can see what the provider said. ACTUAL:
        * no record appears at all, and the vendor's own `Permission Denied / The access token is
@@ -2481,8 +2481,10 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
        * wisdom-panel implementation does `body.data.forEach(...)` on the kits branch, unguarded, on
        * a body whose only key is `errors`. The TypeError is thrown from inside the LOGGING
        * interceptor, so the audit record is never written and the exception that finally reaches
-       * `getKits`' catch is the TypeError rather than the provider's 401. Same family as
-       * nominal-systems/dmi-engine-common#29, and reported there in a comment.
+       * `getKits`' catch is the TypeError rather than the provider's 401. This case is
+       * nominal-systems/dmi-engine-common#29's (its comment of 2026-09-30):
+       * nominal-systems/dmi-engine-common#33 fixed it on that repo's `main`, and #29 stays open until
+       * dmi-engine runs a release with the fix. This test fires then.
        *
        * The positive twin is the audit test in the activation section, which finds the 200 kits
        * page recorded with its accession id — so the interceptor demonstrably works on the success
