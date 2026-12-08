@@ -3,7 +3,7 @@ import { orderPayload, seed, SeededContext } from '../src/seed'
 import { closePool, insertReport } from '../src/sql'
 
 /* Two organizations, no relationship between them. Every test below asserts what a correct
- * multi-tenant API must do — reject, or omit. Each started life as an `it.failing` tripwire for a
+ * multi-tenant API must do — reject, or omit. Each started life as a tripwire for a
  * defect this suite found in dmi-api; every one of those defects is fixed, so every test here is now
  * a plain regression guard, and its comment names the issue and the mechanism it guards. A red
  * here means something the suite guards has broken again: fix the break. See README.md — do not

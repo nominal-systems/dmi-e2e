@@ -614,7 +614,7 @@ dmi-api`, records the copy dmi-api ran with: the version installed in its `node_
 came from (a link, yalc, or the host npm fetched it from), or its lockfile's when nothing is installed. The fast suite builds no image, so
 it ignores the variable and says so in its setup log. Expect the tripwires that track a
 dmi-engine-common defect to fire when the checkout fixes it: *"Failing test passed even though it was supposed to fail"* is the
-candidate doing what it should, not a broken run. Leave their markers in place: they come out in
+candidate doing what it should, not a broken run. Leave them tripwires: they become plain tests in
 the companion change once the release reaches the loops' own builds (see "Tripwires").
 
 ### The idexx mock (VetConnect Plus)
@@ -985,7 +985,9 @@ Six GitHub Actions workflows run the suites: `e2e.yml` the fast suite, and one w
 (`e2e-idexx.yml`, `e2e-antech-v3.yml`, `e2e-zoetis.yml`, `e2e-antech-v6.yml`,
 `e2e-wisdom-panel.yml`). Each loop has a workflow of its own because it needs a `paths:` filter, and
 those are per workflow, not per job — a filter in `e2e.yml` would gate the fast suite too. Each
-loop workflow's header comment carries its reasoning.
+loop workflow's header comment carries its reasoning. Every workflow typechecks the harness before it
+runs a suite, and `e2e.yml` lints it too (`npm run lint`, which carries the tripwire rule:
+"Tripwires").
 
 - **Push to `main`**: every workflow, always.
 - **Pull request**: the fast suite always. A loop only when the harness or a mock (`src/`), compose,
@@ -1125,6 +1127,7 @@ src/
   wisdom-panel-mock/server.js the wisdom-panel mock provider (zero-dependency Node HTTP server)
   published-common/           the build context DMI_ENGINE_COMMON_DIR defaults to: "no checkout"
   poll.ts                     pollUntil, and the order/report/event waits the full-system scenarios share
+  tripwire.ts                 tripwire(issue, title, fn, timeout?): a test for a defect still open, named by its issue ("Tripwires")
   report/summary-reporter.js  jest reporter: writes reports/<suite>/summary.json when the run ends
   report/report.ts            run.json at setup, the run index, publishing to the nginx directory
   report/publish.ts           `npm run report:publish`
@@ -1168,44 +1171,47 @@ scenarios/
   wisdom-panel-full-stack.e2e.ts the wisdom-panel loop (HARNESS_FULL_STACK=1 HARNESS_STACK=wisdom-panel); closes
                               end to end, and one order dmi-api cannot save does not cost the rest of its
                               batch (dmi-api#411)
-                              (which scenarios carry `it.failing` tripwires, and for what: the table under "Tripwires")
+                              (the open tripwires, each with its issue: `grep -rnE '^[[:space:]]*tripwire\(' scenarios`, and "Tripwires")
 ```
 
 ## Tripwires
 
 When this suite finds a defect that is still open, the test asserts the *correct* behaviour and is
-marked `it.failing`. That keeps CI green while the defect exists and turns the test red the moment
-it is fixed. The fix's companion commit here deletes the marker, the test stays on as a plain
-regression guard, and its row leaves the table below. Each tripwire's comment says what it expects,
-what happens today and why, so a fix can be matched to it. The tenant-isolation suite is the worked
-example: every defect it found has been fixed upstream
+declared with `tripwire(issue, title, fn)` from `src/tripwire.ts` instead of `it`. The helper runs it
+as jest's `it.failing`, which keeps CI green while the defect exists and turns the test red the moment
+it is fixed. Its first argument is the issue the tripwire waits for, and it ends up in the test's
+title, so every run lists each tripwire with its issue:
+
+```ts
+tripwire('dmi-engine-idexx-integration#93', 'the order is reported SUBMITTED', async () => { … })
+// jest: ✓ the order is reported SUBMITTED [dmi-engine-idexx-integration#93]
+```
+
+The issue is `<repo>#<n>` for a nominal-systems repo, or `<owner>/<repo>#<n>`, and only that form is
+accepted: the parameter's type refuses a placeholder or a comment URL at `npm run typecheck`, the
+helper throws when the scenario file loads on any other text, such as prose around a reference, and
+`npm run lint` refuses `.failing` anywhere else, so a tripwire does not skip the helper by accident.
+What the form cannot tell is whether the issue is the right one and still open: that is for review.
+A defect with no issue waits for one to be filed before its tripwire lands. Each tripwire's comment
+says what it expects, what happens today and why, so a fix can be matched to it, and the fix's
+companion commit here turns the tripwire into a plain `it`, which stays on as a regression guard.
+The tenant-isolation suite is the worked example: every defect it found has been fixed upstream
 ([dmi-api#347](https://github.com/nominal-systems/dmi-api/pull/347),
 [dmi-api#361](https://github.com/nominal-systems/dmi-api/pull/361)), and all its tests are now
 guards.
 
+The open tripwires, and the issue each one waits for (a call split over lines is listed by its first line):
+
+```bash
+grep -rnE '^[[:space:]]*tripwire\(' scenarios
+```
+
 ### Do not "fix" a red build by relaxing an assertion
 
 If any scenario fails with *"Failing test passed even though it was supposed to fail"*, that is a
-tripwire firing: the defect underneath it was fixed. Delete the `.failing` marker, make the comment
-above the test say what it now guards, move the test out of the scenario's tripwires block where
-the scenario keeps one, and take its row out of the table below. That is the only correct
-response. A plain test that goes red is the same case in reverse — something the suite
+tripwire firing: the defect underneath it was fixed, and the test's title names the issue that
+tracked it. Turn `tripwire('<issue>', '<title>', fn)` into `it('<title>', fn)` (jest's own hint,
+"Remove `.failing`", means that here), make the comment above the test say what it now guards, and
+move the test out of the scenario's tripwires block where the scenario keeps one. That is the only
+correct response. A plain test that goes red is the same case in reverse — something the suite
 guards has broken — and the fix belongs where the break is, not in the assertion.
-
-### Open tripwires on `main`
-
-| Suite | Test | Correct behaviour — and today | Tracked in |
-|---|---|---|---|
-| fast (`smoke`) | `rejects an unauthenticated POST /users` | 401. Today 500 "Unknown authentication strategy 'basic'": dmi-api never registers its HTTP Basic auth, so no user can be created over HTTP | [dmi-api#379](https://github.com/nominal-systems/dmi-api/issues/379) |
-| fast (`smoke`) | `rejects the wrong admin password on POST /users` | 401. Today 500, same cause | [dmi-api#379](https://github.com/nominal-systems/dmi-api/issues/379) |
-| idexx | `the order is reported SUBMITTED` (under `a confirm that succeeds and a manifest fetch after it that fails`) | An order the confirm submitted is reported `SUBMITTED`, whatever becomes of the manifest fetch after it. Today, when that fetch fails, `WAITING_FOR_INPUT`, the status from before the confirm, while the order sits submitted at IDEXX | [dmi-engine-idexx-integration#93](https://github.com/nominal-systems/dmi-engine-idexx-integration/issues/93) |
-| zoetis | `the dmi order's local test list shrinks to the remaining code` | Cancelling one test removes it from the dmi order's test list. Today the provider-side cancel happens, but dmi-api appends the cancelled test to the order's list instead of removing it | not yet filed |
-| antech-v6 | `POST /admin/refs/sync/<provider> stores the reference data it fetched` | 201, and the provider's species, breeds and sexes stored. Today 400 and nothing stored, for every provider — which is why both engine loops seed their reference rows themselves | [dmi-api#378](https://github.com/nominal-systems/dmi-api/issues/378) |
-| antech-v6 | `a provider error on the status poll is recorded in the audit trail` | An audit record carrying the provider's error. Today none: the logging interceptor throws on the error body before it records anything | [a comment on dmi-engine-common#29](https://github.com/nominal-systems/dmi-engine-common/issues/29#issuecomment-5909649362) |
-| antech-v6 | `the integration logs in again when Antech stops accepting its token, and both polls deliver again` | A new login on each refused poll, one or two since the two polls share a tick, and no more over two further orders polls; a draft completed at the provider delivered as SUBMITTED and a result as a FINAL report. Today no poll logs in again: on the polls the 401 reaches the integration as a 500, because the logging interceptor throws on the error body, so its re-login on a 401 never runs and nothing is delivered while the token stays refused (it is cached for 12 hours) | [dmi-engine-antech-v6-integration#95](https://github.com/nominal-systems/dmi-engine-antech-v6-integration/issues/95) |
-| antech-v6 | `an order the provider created after dmi-api stopped waiting ends with the provider's id and SUBMITTED, never a bare ERROR` | Every dmi order for a placement held past `ENGINE_RESPONSE_TIMEOUT` that the provider then completes is SUBMITTED, carrying the provider's id. Today dmi-api answers 504 and records the order ERROR with no external id and discards the engine's late answer; the orders poll, unable to match the provider's order to an order with no id, records it as an order of its own beside it | [dmi-api#365](https://github.com/nominal-systems/dmi-api/issues/365) |
-| antech-v6 | `an order for a patient with no species OR breed mapping is still placeable` | The order is placed. Today the provider refuses it: the integration's default species and default breed are not a valid pair | [dmi-engine-antech-v6-integration#88](https://github.com/nominal-systems/dmi-engine-antech-v6-integration/issues/88) |
-| wisdom-panel | `POST /admin/refs/sync/<provider> stores the reference data it fetched` | As in the antech-v6 loop: dmi-api's defect, not the provider's | [dmi-api#378](https://github.com/nominal-systems/dmi-api/issues/378) |
-| wisdom-panel | `a result whose ideal-weight section is empty yields no ideal-weight items` | No ideal-weight panel. Today three DONE items with no value | [dmi-engine-wisdom-panel-integration#46](https://github.com/nominal-systems/dmi-engine-wisdom-panel-integration/issues/46) |
-| wisdom-panel | `a provider error on the orders poll is recorded in the audit trail` | An audit record carrying the provider's error. Today none, as in the antech-v6 loop | [a comment on dmi-engine-common#29](https://github.com/nominal-systems/dmi-engine-common/issues/29#issuecomment-5909649362) |
-| wisdom-panel | `the integration logs in again when the provider revokes its token, and both polls resume` | A new token once the vendor refuses the old one with a 401, and both feeds read again. Today the token is cached for ten days and nothing replaces it on a refusal, so nothing is delivered until the cache expires or the engine restarts | [dmi-engine-wisdom-panel-integration#53](https://github.com/nominal-systems/dmi-engine-wisdom-panel-integration/issues/53) |

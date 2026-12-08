@@ -1,6 +1,7 @@
 import { ApiClient } from '../src/api-client'
 import { env } from '../src/env'
 import { MYSQL, restoreServices, serviceFaults } from '../src/services'
+import { tripwire } from '../src/tripwire'
 
 /* Proves the harness can reach a real, fully-wired dmi-api: the app booted, all migrations
  * applied, and MySQL/Mongo/ActiveMQ are all reachable from it. If this fails, nothing else in the
@@ -70,16 +71,16 @@ describe('smoke', () => {
    * throws 500 "Unknown authentication strategy 'basic'" before any auth logic runs. A correct app
    * rejects an unauthenticated create with 401. This blocks the documented user-provisioning
    * flow; the seeder works around it with a direct SQL insert (see src/sql.ts). The existing
-   * dmi-api "e2e" specs stub the guard, which is why this went unnoticed. Remove `.failing` once
-   * Basic auth is registered. */
-  it.failing('rejects an unauthenticated POST /users', async () => {
+   * dmi-api "e2e" specs stub the guard, which is why this went unnoticed. It becomes a plain test
+   * once Basic auth is registered. */
+  tripwire('dmi-api#379', 'rejects an unauthenticated POST /users', async () => {
     const response = await api.post('/users', { email: 'nobody@example.test', password: 'nope' })
     expect(response.status).toBe(401)
   })
 
   /* Tripwire (dmi-api#379, same root cause): with the strategy unregistered, even a well-formed
    * Basic header carrying the wrong password 500s instead of a clean 401. */
-  it.failing('rejects the wrong admin password on POST /users', async () => {
+  tripwire('dmi-api#379', 'rejects the wrong admin password on POST /users', async () => {
     const response = await api
       .withBasicAuth(env.admin.username, 'definitely-not-the-password')
       .post('/users', { email: 'nobody@example.test', password: 'nope' })

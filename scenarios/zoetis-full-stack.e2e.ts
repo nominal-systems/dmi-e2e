@@ -4,6 +4,7 @@ import { FOLLOWING_STATE_WAIT_MS, pollUntil, waitForEvents, waitForOrderStatus }
 import { lookupRefCode } from '../src/refs'
 import { adminLogin, orderPayload, seedOrganization, SeededOrg } from '../src/seed'
 import { closePool } from '../src/sql'
+import { tripwire } from '../src/tripwire'
 
 /* Full-system gate for Zoetis (HARNESS_FULL_STACK=1, HARNESS_STACK=zoetis): dmi-api under a
  * NORMAL NODE_ENV, wired over real MQTT/Bull/HTTP to the REAL `dmi-engine-zoetis-integration`
@@ -1062,14 +1063,14 @@ describe('zoetis full-stack (Zoetis mock)', () => {
       expect(received.testCodes).toEqual([serviceCode])
     }, 30_000)
 
-    /* Tripwire (no issue filed yet; see the README's "Tripwires"): this asserts the CORRECT
-     * expectation and is marked `failing` while dmi-api behaves otherwise — it passes CI as long as
-     * the defect exists and goes red the moment someone fixes it, forcing the marker off. Mechanically:
+    /* Tripwire (nominal-systems/dmi-api#420): this asserts the CORRECT expectation while dmi-api
+     * behaves otherwise — it passes CI as long as the defect exists and goes red the moment someone
+     * fixes it, which makes it a plain test (src/tripwire.ts). Mechanically:
      * dmi-api's cancelOrderTests (orders.service.ts) re-saves the order with
      * `tests: [...order.tests, ...tests]` — the cancelled test is appended to the local list, never
      * removed — so the list still carries the cancelled code even though the provider-side
      * cancellation (previous test) really happened. */
-    it.failing('the dmi order\'s local test list shrinks to the remaining code', async () => {
+    tripwire('dmi-api#420', 'the dmi order\'s local test list shrinks to the remaining code', async () => {
       const order = await org.api.get(`/orders/${cancelOrderId}`)
 
       expect(order.status).toBe(200)

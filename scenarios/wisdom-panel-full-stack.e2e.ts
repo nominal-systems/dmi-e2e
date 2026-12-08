@@ -5,6 +5,7 @@ import { FOLLOWING_STATE_WAIT_MS, pollUntil, waitForOrderStatus } from '../src/p
 import { lookupRefCode } from '../src/refs'
 import { adminLogin, orderPayload, seedOrganization, SeededOrg } from '../src/seed'
 import { closePool, query } from '../src/sql'
+import { tripwire } from '../src/tripwire'
 
 /* Full-system gate for Wisdom Panel (HARNESS_FULL_STACK=1, HARNESS_STACK=wisdom-panel): dmi-api
  * under a NORMAL NODE_ENV, wired over real MQTT/Bull/HTTP to the REAL `dmi-engine` container —
@@ -2396,12 +2397,13 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
 
   /* ---- tripwires ----
    *
-   * Each tripwire asserts the CORRECT behaviour and is marked `failing` while the platform does not
-   * have it. That keeps CI green while the defect stands, and turns the test red the moment someone
-   * fixes it — at which point the `.failing` marker comes off in the same commit and the test stays
-   * on as a plain regression guard, outside this block. A tripwire that PASSES is a red run: jest
-   * reports "Failing test passed even though it was supposed to fail", and the only correct
-   * response is to delete the marker, not to relax the assertion.
+   * Each tripwire asserts the CORRECT behaviour and is declared with `tripwire()` (src/tripwire.ts),
+   * naming the issue that tracks its defect, while the platform does not have it. That keeps CI
+   * green while the defect stands, and turns the test red the moment someone fixes it — at which
+   * point it becomes a plain `it` in the same commit and stays on as a regression guard, outside
+   * this block. A tripwire that PASSES is a red run: jest reports "Failing test passed even though
+   * it was supposed to fail", and the only correct response is to make it a plain test, not to
+   * relax the assertion.
    *
    * Each is paired with a positive that proves the mechanism is live, and each cleans up in a
    * `finally` so the tests after it are unaffected. Three tests here POISON THE POLLS while they
@@ -2411,7 +2413,7 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
    * twin ends by proving the same, and the token-revocation tripwire, which has nothing after it,
    * comes LAST. */
   describe('tripwires: behaviours the loop should have and does not', () => {
-    it.failing('POST /admin/refs/sync/<provider> stores the reference data it fetched', async () => {
+    tripwire('dmi-api#378', 'POST /admin/refs/sync/<provider> stores the reference data it fetched', async () => {
       /* EXPECTED: the admin ref sync fetches the provider's species/breeds/sexes (it does — the
        * reference-data test above reads exactly those lists over the same RPC) and upserts them as
        * provider_ref rows, which is the only way a canonical dmi ref becomes mappable to a provider
@@ -2440,7 +2442,7 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
       })
     })
 
-    it.failing('a result whose ideal-weight section is empty yields no ideal-weight items', async () => {
+    tripwire('dmi-engine-wisdom-panel-integration#46', 'a result whose ideal-weight section is empty yields no ideal-weight items', async () => {
       /* EXPECTED: `"ideal_weight_result": {}` — a body a sizeable minority of the provider's live
        * result sets carry — carries no ideal weight, so the report should carry no ideal-weight
        * panel (or an empty one). ACTUAL: three DONE observations with no value at all.
@@ -2456,7 +2458,7 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
        *
        * The positive twin is the test that seeded this result set: the report reached FINAL and its
        * breed percentages are exact, so the batch itself is demonstrably healthy — and it is the
-       * precondition guard for this test, since `it.failing` cannot tell "the ideal-weight panel is
+       * precondition guard for this test, since a tripwire cannot tell "the ideal-weight panel is
        * still there" from "no report arrived at all". The two are separated below so that the
        * message names which one it is when this is run as a plain `it`. */
       const codes = (await panelsFor(emptySectionsOrderId)).map((panel) => panel.code)
@@ -2468,7 +2470,7 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
       expect(codes).not.toContain('ideal_weight_result')
     }, 30_000)
 
-    it.failing('a provider error on the orders poll is recorded in the audit trail', async () => {
+    tripwire('dmi-engine-common#29', 'a provider error on the orders poll is recorded in the audit trail', async () => {
       /* EXPECTED: when the provider answers a poll with an error, the failure is stored as an
        * external request with that status, so an operator can see what the provider said. ACTUAL:
        * no record appears at all, and the vendor's own `Permission Denied / The access token is
@@ -2479,8 +2481,10 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
        * wisdom-panel implementation does `body.data.forEach(...)` on the kits branch, unguarded, on
        * a body whose only key is `errors`. The TypeError is thrown from inside the LOGGING
        * interceptor, so the audit record is never written and the exception that finally reaches
-       * `getKits`' catch is the TypeError rather than the provider's 401. Same family as
-       * nominal-systems/dmi-engine-common#29, and reported there in a comment.
+       * `getKits`' catch is the TypeError rather than the provider's 401. This case is
+       * nominal-systems/dmi-engine-common#29's (its comment of 2026-09-30):
+       * nominal-systems/dmi-engine-common#33 fixed it on that repo's `main`, and #29 stays open until
+       * dmi-engine runs a release with the fix. This test fires then.
        *
        * The positive twin is the audit test in the activation section, which finds the 200 kits
        * page recorded with its accession id — so the interceptor demonstrably works on the success
@@ -2698,7 +2702,7 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
         expect({ kitsPollsAnswered200AfterTheDisarm: resumed.length > 0 }).toEqual({ kitsPollsAnswered200AfterTheDisarm: true })
       }, NEGATIVE_WAIT_MS + ORDER_WAIT_MS + 60_000)
 
-      it.failing('the integration logs in again when the provider revokes its token, and both polls resume', async () => {
+      tripwire('dmi-engine-wisdom-panel-integration#53', 'the integration logs in again when the provider revokes its token, and both polls resume', async () => {
         /* EXPECTED: when Wisdom refuses the token the engine holds with a 401, as it did from
          * 2026-11-23 after a maintenance, the integration obtains a new one and both polls are read
          * again: a kit activated at the provider after the revocation becomes an order (the kits
