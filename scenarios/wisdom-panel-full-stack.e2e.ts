@@ -71,9 +71,10 @@ const POLL_MS = 3_000
  * job is retried three times with exponential backoff before the next repeat takes over. */
 const COMPLETION_WAIT_MS = 60_000
 const ORDER_WAIT_MS = 45_000
-/* How long to wait before concluding that something did NOT happen. Used by the tripwires and by
- * the foreign-hospital negative, where a short budget is the point. */
-const NEGATIVE_WAIT_MS = 25_000
+/* How long to wait before concluding that something did NOT happen: four polls. Used by the
+ * tripwires, which a fix would flip within a poll, and by the foreign-hospital negative, where a
+ * short budget is the point and the two tests before it show the channel live within one poll. */
+const NEGATIVE_WAIT_MS = POLL_MS * 4
 
 /* ---- ref mapping ----
  *

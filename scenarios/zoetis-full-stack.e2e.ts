@@ -17,7 +17,8 @@ import { closePool } from '../src/sql'
  * integration builds a <LabReport> request document and POSTs it, once, to
  * `{baseUrl}/vetsync/v1/orders` under HTTP Basic -> the mock answers with the order-status document,
  * whose `client_order_id` the integration assigns as BOTH the requisitionId and the externalId. Then
- * two Bull jobs tick every 30s: the results poll reads /orders/batch/results and, once a test seeds a
+ * two Bull jobs tick every poll interval (ZOETIS_*_POLLING_INTERVAL_MS: 30 s by default, 3 s in the
+ * harness): the results poll reads /orders/batch/results and, once a test seeds a
  * result there, emits `external_results` (-> report) and `external_order_results` (-> order
  * COMPLETED) before acking the batch; the orders poll reads /orders, fetches each order's status and
  * results, emits `external_orders`, and acks each order individually.
@@ -40,9 +41,9 @@ import { closePool } from '../src/sql'
  *     dummy by design) but requires them PRESENT and requires that join to have happened.
  *   - There are TWO acknowledge channels, and both are asserted below: results ack as a batch, orders
  *     ack one at a time by POSTing to the `href` the order-status document advertises.
- *   - The poll interval is hardcoded to 30s in the integration and is NOT env-tunable (idexx exposes
- *     IDEXX_*_POLLING_INTERVAL_MS), exactly as with antech — so the waits below budget whole
- *     intervals. A slow pass here is the poll cadence, not a hang.
+ *   - The polls run every ZOETIS_*_POLLING_INTERVAL_MS, which the compose profile dials down from
+ *     the integration's 30 s to 3 s (HARNESS_ZOETIS_POLL_MS), as it does idexx's and antech's. The
+ *     waits below are still sized for 30 s.
  *
  * RECONCILIATION IS externalId-ONLY, unlike the idexx and antech-v3 loops. Their results carry an
  * extracted order, which dmi-api's `ProviderResultUtils.isMatchingOrder` compares with the order it
@@ -58,14 +59,16 @@ import { closePool } from '../src/sql'
  * the test code, the species and the gender. A mock that substituted its own values would make the
  * forwarding assertions below pass against its own invention. */
 
-/* The integration's Bull jobs repeat every 30s (hardcoded). A result seeded just after a tick waits a
- * full interval, and the job is only scheduled once the integration has handled the start event — so
- * allow three intervals plus slack before calling the loop broken. */
+/* Three of the integration's default 30 s intervals plus slack before calling the loop broken: a
+ * result seeded just after a tick waits a full interval, and the job is only scheduled once the
+ * integration has handled the start event. Sized for the default rather than the 3 s the harness
+ * sets, so that the loop still closes against an integration older than its
+ * ZOETIS_*_POLLING_INTERVAL_MS. A wait ends when its state arrives, so a green run never spends it. */
 const COMPLETION_WAIT_MS = 120_000
 
-/* The orders channel acks on its own 30s cadence, independently of the results channel, and only
+/* The orders channel acks on its own cadence, independently of the results channel, and only
  * re-reports an order once its status has actually changed — so the COMPLETED acknowledgement can be
- * up to a full interval behind completion itself. */
+ * up to a full interval behind completion itself. Sized for 30 s, like the wait above. */
 const ORDER_ACK_WAIT_MS = 90_000
 
 /* The analytes the mock reports on. Genuine Zoetis analyte codes (CA is a CDP-panel mnemonic); the
@@ -409,8 +412,8 @@ describe('zoetis full-stack (Zoetis mock)', () => {
       /* Deterministic completion: the mock holds no results until a test seeds one, so the results
        * poll stays empty until this point. Seed a synthetic `Done` result for this order; the
        * integration's next results poll then pulls the <LabReports> document, maps it and pushes it
-       * back to dmi-api. This is the slow step — up to a full 30s hardcoded interval before the poll
-       * even fires. */
+       * back to dmi-api. This is the slow step — up to a full poll interval before the poll even
+       * fires. */
       expectOk(
         await mock.post(`/__control__/orders/${requisitionId}/results`, {}),
         'seed a result at the mock',
@@ -978,6 +981,20 @@ describe('zoetis full-stack (Zoetis mock)', () => {
      * first order's delivery was handled too — see the last test. */
     let cancelOrderId: string
     let cancelRequisitionId: string
+
+    /* Ends the orders-poll failure that holds both cancellations back; true when one was armed. */
+    async function disarmOrdersPollFailure (): Promise<boolean> {
+      return expectOk<{ disarmed: boolean }>(
+        await mock.delete('/__control__/scenarios/batchOrders'),
+        'disarm the orders-poll failure',
+      ).disarmed
+    }
+
+    /* And after a red between arming and disarming, so that no later poll stays failed. */
+    afterAll(async () => {
+      await disarmOrdersPollFailure()
+    })
+
     /* The second order, which dmi-api never cancels: the provider does (the mock's control plane). */
     let providerCancelOrderId: string
     let providerCancelRequisitionId: string
@@ -1088,15 +1105,16 @@ describe('zoetis full-stack (Zoetis mock)', () => {
       expect(order.body.status).toBe('SUBMITTED')
 
       /* Line both cancellations up for ONE orders feed, deterministically rather than by hoping no
-       * tick lands between them: a one-shot failure on the orders poll, armed BEFORE either
-       * cancellation. The next tick consumes it and serves nothing; by the tick after, both orders
-       * are CANCELLED and unacknowledged, and are served together. (Same device as the two-orders
-       * block's results batch. The two cancellations below take about a second, so the one way this
-       * misses — two ticks inside that second — cannot happen at a 30s cadence; the last test asserts
-       * the shared feed rather than assume it.) */
+       * tick lands between them: the orders poll fails, armed BEFORE either cancellation and held
+       * until both are in, at whatever cadence the polls run. The provider-cancel test disarms it,
+       * and the next tick serves both orders, CANCELLED and unacknowledged, together. (The
+       * two-orders block's results batch takes a one-shot instead: its two seeds are milliseconds
+       * apart. These two cancellations take a second or more, and at 3 s a one-shot would leave
+       * the second at the mercy of the next tick. The last test asserts the shared feed rather than
+       * assume it.) */
       expectOk(
-        await mock.post('/__control__/scenarios', { key: 'batchOrders', status: 500, once: true }),
-        'arm a one-shot orders-poll failure to put both cancellations in one feed',
+        await mock.post('/__control__/scenarios', { key: 'batchOrders', status: 500 }),
+        'fail every orders poll until both cancellations are in',
       )
     }, 60_000)
 
@@ -1106,9 +1124,9 @@ describe('zoetis full-stack (Zoetis mock)', () => {
 
       /* Watermark AFTER the DELETE returned: cancelOrder emits its own order:updated synchronously
        * before responding, so every event above this seq is someone else's doing — which is what
-       * lets the tests below attribute a later event to the orders channel. (A poll tick could in
-       * principle fire in the gap between the DELETE and this read; the window is milliseconds
-       * against a 30s cadence.) */
+       * lets the tests below attribute a later event to the orders channel. (No orders poll can
+       * deliver anything in the gap between the DELETE and this read: each fails until both
+       * cancellations are in.) */
       const events = expectOk<{ data: Array<{ seq: number }> }>(
         await org.api.get('/events', { start_seq: 0, limit: 1000 }),
         'read events after cancelling',
@@ -1147,13 +1165,16 @@ describe('zoetis full-stack (Zoetis mock)', () => {
        * gave it: from here the orders channel is the only way the cancellation can reach it. */
       const order = await org.api.get(`/orders/${providerCancelOrderId}`)
       expect(order.body.status).toBe('SUBMITTED')
+
+      /* Both cancellations are in: the next orders poll serves them together. */
+      expect(await disarmOrdersPollFailure()).toBe(true)
     }, 30_000)
 
     it('the orders channel carries the provider\'s cancellation: SUBMITTED -> CANCELLED, with exactly one order:updated', async () => {
       /* The CANCELLED branch of ZoetisMapper.getOrderStatus, on the order whose CANCELLED reading is
        * news to dmi-api. The ack gate proves the poll served and processed it (poll -> fetch -> emit
-       * -> ack, the same argument as the WAITING-FOR-SAMPLE test above). Two ticks at most: the
-       * first is the one armed to fail. */
+       * -> ack, the same argument as the WAITING-FOR-SAMPLE test above). The first tick after the
+       * disarm serves it. */
       const received = await pollUntil(
         async () => await mock.get(`/__control__/orders/${providerCancelRequisitionId}`),
         (r) => r.body?.acknowledgedStatus === 'CANCELLED',

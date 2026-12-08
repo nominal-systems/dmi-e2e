@@ -18,9 +18,8 @@ name: e2e-antech-v3
 # PR. No credentials or real Antech endpoints are involved — the harness runs entirely against the
 # mock, whose data is synthetic.
 #
-# Note this suite is slower than the idexx one: the antech integration hardcodes its Bull poll
-# interval to 30s with no env knob (unlike idexx's IDEXX_*_POLLING_INTERVAL_MS), so the loop waits
-# whole intervals rather than the ~3s the idexx run is dialled down to.
+# The integration's Bull poll intervals (ANTECH_*_POLLING_INTERVAL_MS, 30 s by default) are dialled
+# down to 3 s here, as idexx's are, so the loop does not wait out whole 30 s intervals.
 
 on:
   push:

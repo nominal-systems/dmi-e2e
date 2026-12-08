@@ -18,10 +18,8 @@ name: e2e-zoetis
 # mock, whose data is synthetic, and the mock builds even the URLs the integration POSTs back to
 # (the order-status `link href`s) from the request's own Host header.
 #
-# Note this suite is slower than the idexx one, for the same reason the antech-v3 one is: the zoetis
-# integration hardcodes both its Bull poll intervals to 30s with no env knob (unlike idexx's
-# IDEXX_*_POLLING_INTERVAL_MS), so the loop waits whole intervals rather than the ~3s the idexx run
-# is dialled down to.
+# The integration's Bull poll intervals (ZOETIS_*_POLLING_INTERVAL_MS, 30 s by default) are dialled
+# down to 3 s here, as idexx's are, so the loop does not wait out whole 30 s intervals.
 
 on:
   push:

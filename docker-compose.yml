@@ -207,9 +207,9 @@ services:
   # carried inside each MQTT message (the provider configuration). Built from its own (Node-20)
   # Dockerfile's `production` stage, as the repo ships it — like idexx.
   #
-  # Note there is no polling-interval env var to set here: the antech integration hardcodes both its
-  # results and orders Bull intervals to 30s (src/config/configuration.ts), where idexx exposes
-  # IDEXX_*_POLLING_INTERVAL_MS. That is why the antech-v3 scenario budgets a longer completion wait.
+  # Its results and orders Bull jobs repeat every ANTECH_RESULTS_POLLING_INTERVAL_MS and
+  # ANTECH_ORDERS_POLLING_INTERVAL_MS (30 s by default, src/config/configuration.ts), dialled down
+  # here like idexx's so that the loop closes quickly.
   dmi-engine-antech-integration:
     profiles: ['antech-v3']
     build:
@@ -224,6 +224,8 @@ services:
       MQTT_PORT: '1883'
       REDIS_HOST: redis
       REDIS_PORT: '6379'
+      ANTECH_RESULTS_POLLING_INTERVAL_MS: '${HARNESS_ANTECH_V3_POLL_MS:-3000}'
+      ANTECH_ORDERS_POLLING_INTERVAL_MS: '${HARNESS_ANTECH_V3_POLL_MS:-3000}'
     depends_on:
       - activemq
       - redis
@@ -404,6 +406,12 @@ services:
       REDIS_PORT: '6379'
       ANTECH_V6_POLLING_INTERVAL_MS: '${HARNESS_ANTECH_V6_POLL_MS:-3000}'
       WISDOM_PANEL_POLLING_INTERVAL_MS: '${HARNESS_WISDOM_PANEL_POLL_MS:-3000}'
+      # The antech-v6 integration's timeout for a call to Antech (60 s by default), dialled down so
+      # that the test of a status poll held past it costs about 21 s instead of 61 s. It stays well
+      # above the 13 s for which the engine-timeout tests hold a placement (dmi-api's
+      # ENGINE_RESPONSE_TIMEOUT and 3 s). That hold has to end inside the timeout, and those tests
+      # refuse to run otherwise. The scenario reads HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS as well.
+      ANTECH_V6_HTTP_TIMEOUT_MS: '${HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS:-20000}'
       STATSIG_ENABLED: 'false'
       # dmi-engine-common logs every outbound provider request; the only diagnostic when a poll
       # fails silently.
@@ -497,9 +505,9 @@ services:
   # default to 3000; pinning it here removes the ambiguity. Nothing in the harness calls the
   # integration over HTTP anyway — it is driven entirely over MQTT.
   #
-  # Note there is no polling-interval env var to set: like antech, the zoetis integration hardcodes
-  # both its results and orders Bull intervals to 30s (src/config/configuration.ts), where idexx
-  # exposes IDEXX_*_POLLING_INTERVAL_MS. That is why the zoetis scenario budgets a longer wait.
+  # Its results and orders Bull jobs repeat every ZOETIS_RESULTS_POLLING_INTERVAL_MS and
+  # ZOETIS_ORDERS_POLLING_INTERVAL_MS (30 s by default, src/config/configuration.ts), dialled down
+  # here like idexx's so that the loop closes quickly.
   dmi-engine-zoetis-integration:
     profiles: ['zoetis']
     build:
@@ -514,6 +522,8 @@ services:
       MQTT_PORT: '1883'
       REDIS_HOST: redis
       REDIS_PORT: '6379'
+      ZOETIS_RESULTS_POLLING_INTERVAL_MS: '${HARNESS_ZOETIS_POLL_MS:-3000}'
+      ZOETIS_ORDERS_POLLING_INTERVAL_MS: '${HARNESS_ZOETIS_POLL_MS:-3000}'
     depends_on:
       - activemq
       - redis
