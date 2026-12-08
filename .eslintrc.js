@@ -25,15 +25,16 @@ module.exports = {
       ignoreRestSiblings: true
     }],
     // A tripwire names the issue it waits for, so it goes through src/tripwire.ts, never a bare
-    // `.failing`. Any `.failing` or `['failing']`, whatever it is read from: `it`, `test`, an alias
-    // of either, `it.only`, a cast. Nothing else in the harness has a property of that name.
+    // `.failing`. Any `.failing` or `['failing']`, the key written as a template literal too,
+    // whatever it is read from: `it`, `test`, an alias of either, `it.only`, a cast; and `failing`
+    // destructured, by name or as a string key. Nothing else in the harness has a property of that name.
     'no-restricted-syntax': ['error',
       {
-        selector: "MemberExpression[property.name='failing'], MemberExpression[property.value='failing']",
+        selector: "MemberExpression[property.name='failing'], MemberExpression[property.value='failing'], MemberExpression > TemplateLiteral.property > TemplateElement[value.cooked='failing']",
         message: "A tripwire names its issue: use tripwire('<repo>#<n>', title, fn) from src/tripwire.ts, not a bare .failing."
       },
       {
-        selector: "ObjectPattern > Property[key.name='failing']",
+        selector: "ObjectPattern > Property[key.name='failing'], ObjectPattern > Property[key.value='failing']",
         message: "A tripwire names its issue: use tripwire('<repo>#<n>', title, fn) from src/tripwire.ts, not a bare .failing."
       }
     ]

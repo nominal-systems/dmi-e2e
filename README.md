@@ -1171,7 +1171,7 @@ scenarios/
   wisdom-panel-full-stack.e2e.ts the wisdom-panel loop (HARNESS_FULL_STACK=1 HARNESS_STACK=wisdom-panel); closes
                               end to end, and one order dmi-api cannot save does not cost the rest of its
                               batch (dmi-api#411)
-                              (the open tripwires, each with its issue: `grep -rn "tripwire(" scenarios`, and "Tripwires")
+                              (the open tripwires, each with its issue: `grep -rnE '^[[:space:]]*tripwire\(' scenarios`, and "Tripwires")
 ```
 
 ## Tripwires
@@ -1200,10 +1200,10 @@ The tenant-isolation suite is the worked example: every defect it found has been
 [dmi-api#361](https://github.com/nominal-systems/dmi-api/pull/361)), and all its tests are now
 guards.
 
-The open tripwires, and the issue each one waits for:
+The open tripwires, and the issue each one waits for (a call split over lines is listed by its first line):
 
 ```bash
-grep -rn "tripwire('" scenarios
+grep -rnE '^[[:space:]]*tripwire\(' scenarios
 ```
 
 ### Do not "fix" a red build by relaxing an assertion

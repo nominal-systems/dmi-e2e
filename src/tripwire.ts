@@ -11,7 +11,7 @@
  * guards. Never relax the assertion instead (the README's "Tripwires").
  *
  * Every tripwire goes through here. ESLint refuses `.failing` anywhere else (.eslintrc.js), so
- * `grep -rn "tripwire('" scenarios` lists every open tripwire and its issue. */
+ * `grep -rnE '^[[:space:]]*tripwire\(' scenarios` lists every open tripwire and its issue. */
 
 /* `<repo>#<number>` for a nominal-systems repo (`dmi-api#379`), or `<owner>/<repo>#<number>`.
  * The type rejects a placeholder ('not yet filed') or a comment URL (`…/issues/29#issuecomment-…`)
@@ -22,7 +22,7 @@ export type IssueRef = `${string}#${number}`
 
 const ISSUE_REF = /^([a-z0-9-]+\/)?[a-z0-9-]+#[1-9]\d*$/
 
-export function tripwire (issue: IssueRef, title: string, fn: () => Promise<void>, timeout?: number): void {
+export function tripwire (issue: IssueRef, title: string, fn: jest.ProvidesCallback, timeout?: number): void {
   if (!ISSUE_REF.test(issue)) {
     throw new Error(`tripwire: '${issue}' is not an issue reference (expected <repo>#<n> or <owner>/<repo>#<n>), in '${title}'`)
   }
