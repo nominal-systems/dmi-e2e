@@ -72,9 +72,13 @@ const POLL_MS = 3_000
 const COMPLETION_WAIT_MS = 60_000
 const ORDER_WAIT_MS = 45_000
 /* How long to wait before concluding that something did NOT happen: four polls. Used by the
- * tripwires, which a fix would flip within a poll, and by the foreign-hospital negative, where a
- * short budget is the point and the two tests before it show the channel live within one poll. */
+ * foreign-hospital negative, where a short budget is the point and the two tests before it show the
+ * channel live within one poll, and by the tripwires, for the wait their defect makes run out: the
+ * state a fix would bring follows from the next poll or the one after. */
 const NEGATIVE_WAIT_MS = POLL_MS * 4
+/* How long to wait for the polls to reach something they are sure to reach, such as a revocation
+ * armed on the feeds they read. Generous, since it ends as soon as they do. */
+const POLL_WAIT_MS = 25_000
 
 /* ---- ref mapping ----
  *
@@ -2634,7 +2638,7 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
             stillArmed: armed.id,
           })
 
-          polls = await pollUntil(revocationNow, pollsRefused, NEGATIVE_WAIT_MS, 500)
+          polls = await pollUntil(revocationNow, pollsRefused, POLL_WAIT_MS, 500)
 
           const old = await fetch(kitsUrl, { headers: { authorization: `Bearer ${probeToken}`, accept: '*/*' } })
           oldAnswer = { status: old.status, body: await old.json() }
@@ -2697,7 +2701,7 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
           1_000,
         )
         expect({ kitsPollsAnswered200AfterTheDisarm: resumed.length > 0 }).toEqual({ kitsPollsAnswered200AfterTheDisarm: true })
-      }, NEGATIVE_WAIT_MS + ORDER_WAIT_MS + 60_000)
+      }, POLL_WAIT_MS + ORDER_WAIT_MS + 60_000)
 
       it.failing('the integration logs in again when the provider revokes its token, and both polls resume', async () => {
         /* EXPECTED: when Wisdom refuses the token the engine holds with a 401, as it did from

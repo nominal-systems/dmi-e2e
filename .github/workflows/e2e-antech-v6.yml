@@ -167,8 +167,10 @@ jobs:
 
       # Paired with HARNESS_KEEP_UP above: the harness no longer tears itself down, so do it here.
       # `always()` so a failed run cleans up too (the runner is ephemeral, but leaving the volumes
-      # behind would poison a self-hosted one).
+      # behind would poison a self-hosted one). `--timeout 0`, as the harness's own teardown does: the
+      # stack is being deleted, and the mocks and the engines don't stop on SIGTERM, so compose would
+      # otherwise wait 10 s for each of them.
       - name: Tear down the stack
         if: always()
         working-directory: dmi-e2e
-        run: docker compose --profile antech-v6 down -v
+        run: docker compose --profile antech-v6 down -v --timeout 0

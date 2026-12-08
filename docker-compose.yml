@@ -409,8 +409,8 @@ services:
       # The antech-v6 integration's timeout for a call to Antech (60 s by default), dialled down so
       # that the test of a status poll held past it costs about 21 s instead of 61 s. It stays well
       # above the 13 s for which the engine-timeout tests hold a placement (dmi-api's
-      # ENGINE_RESPONSE_TIMEOUT and 3 s). That hold has to end inside the timeout, and those tests
-      # refuse to run otherwise. The scenario reads HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS as well.
+      # ENGINE_RESPONSE_TIMEOUT and 3 s). That hold has to end inside the timeout, and a test before
+      # them goes red otherwise. The scenario reads HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS as well.
       ANTECH_V6_HTTP_TIMEOUT_MS: '${HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS:-20000}'
       STATSIG_ENABLED: 'false'
       # dmi-engine-common logs every outbound provider request; the only diagnostic when a poll

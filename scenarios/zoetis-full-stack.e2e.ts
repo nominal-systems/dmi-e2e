@@ -951,9 +951,9 @@ describe('zoetis full-stack (Zoetis mock)', () => {
         })
       }
 
-      /* The orders feed is the other array-shaped parse path. Both orders are placed within one tick
-       * of each other, so it should have carried both at once — but assert it rather than assume it,
-       * for the same reason as the batch above. */
+      /* The orders feed is the other array-shaped parse path. Both orders are placed milliseconds
+       * apart, so a feed should have carried both at once — but assert it rather than assume it, for
+       * the same reason as the batch above. */
       const feeds = expectOk<{ maxOrdersInOneFeed: number }>(
         await mock.get('/__control__/feeds'),
         'read the mock feed high-water marks',
@@ -1109,9 +1109,9 @@ describe('zoetis full-stack (Zoetis mock)', () => {
        * until both are in, at whatever cadence the polls run. The provider-cancel test disarms it,
        * and the next tick serves both orders, CANCELLED and unacknowledged, together. (The
        * two-orders block's results batch takes a one-shot instead: its two seeds are milliseconds
-       * apart. These two cancellations take a second or more, and at 3 s a one-shot would leave
-       * the second at the mercy of the next tick. The last test asserts the shared feed rather than
-       * assume it.) */
+       * apart. A one-shot would hold these two together only while the arming and both
+       * cancellations fit inside one interval; held, the feed depends on neither their spacing nor
+       * the cadence. The last test asserts the shared feed rather than assume it.) */
       expectOk(
         await mock.post('/__control__/scenarios', { key: 'batchOrders', status: 500 }),
         'fail every orders poll until both cancellations are in',

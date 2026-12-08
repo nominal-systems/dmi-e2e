@@ -87,17 +87,25 @@ const POLL_MS = 3_000
  * poll does a login + status + per-order result-status + (sometimes) a TRF fetch per tick. */
 const COMPLETION_WAIT_MS = 60_000
 const ORDER_ACK_WAIT_MS = 45_000
-/* How long to wait before concluding that something did NOT happen: four polls. Used by the
- * status-poll audit tripwire, by the guard that a COMPLETED order does not go back, and by the two
- * provider statuses that leave an order SUBMITTED, where a short budget is the point. Each of those
- * waits starts once the poll it is about has been seen, or is a tripwire that a fix would flip
- * within a poll. */
+/* How long to wait before concluding that something did NOT happen: four polls. Used by the guard
+ * that a COMPLETED order does not go back and by the two provider statuses that leave an order
+ * SUBMITTED, each of which starts its wait once the poll it is about has been seen. And by the
+ * tripwires, for the wait their defect makes run out: the state a fix would bring follows from the
+ * next poll or the one after. */
 const NEGATIVE_WAIT_MS = POLL_MS * 4
+/* How long to wait for the polls to reach something they are sure to reach, such as a fault or a
+ * revocation armed on the feeds they read. Generous, since it ends as soon as they do. */
+const POLL_WAIT_MS = 20_000
 /* The integration's timeout for a call to Antech: ANTECH_V6_HTTP_TIMEOUT_MS, 60 s by default, which
  * the compose profile sets from HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS. Read from this process's own
  * environment, like HARNESS_IDEXX_HTTP_TIMEOUT_MS in the idexx scenario: a value in a slot tree's
  * .env reaches compose but not the test. */
 const HTTP_TIMEOUT_MS = Number(process.env.HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS || 20_000)
+if (!(HTTP_TIMEOUT_MS > 0)) {
+  throw new Error(
+    `HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS='${process.env.HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS}' is not a timeout in milliseconds`,
+  )
+}
 /* How long dmi-api gets to apply a status the orders poll has delivered. The orders-channel tests
  * start this wait only once the mock has re-acknowledged the order at its new status, and the
  * integration emits `external_orders` BEFORE it acknowledges, so all that is left is dmi-api
@@ -3268,7 +3276,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       const { fault } = await withFault({ key: 'getStatus', fault: 'hold', delayMs: HOLD_MS }, async () => {
         /* The next status call is the orders poll's first, the labOrder feed: nothing else asks for
          * it, and nothing is waiting on the feed for a labResult call to follow one. */
-        const taken = await pollUntil(async () => await faultOn('getStatus'), (now) => (now?.hits ?? 0) >= 1, NEGATIVE_WAIT_MS, 250)
+        const taken = await pollUntil(async () => await faultOn('getStatus'), (now) => (now?.hits ?? 0) >= 1, POLL_WAIT_MS, 250)
         expect({ taken: taken?.hits }).toEqual({ taken: 1 })
         /* Placed while that poll is held: only a later status call can deliver it. */
         const created = expectOk<{ status: string }>(
@@ -3287,6 +3295,13 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
 
       /* Given up on by the integration at its timeout, not answered at the end of the hold. */
       const held = fault.requests[0]
+      if (held?.outcome === 'answered') {
+        throw new Error(
+          `the held status poll was answered at the end of its ${HOLD_MS} ms hold: the integration did not give up on it ` +
+            `at ${HTTP_TIMEOUT_MS} ms (HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS), so it does not take its timeout from ` +
+            'ANTECH_V6_HTTP_TIMEOUT_MS',
+        )
+      }
       expect(fired(fault)).toEqual({ hits: 1, outcomes: ['client-closed'] })
       expect({
         heldMs: held.ms,
@@ -3305,7 +3320,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       const askedAgainMs = Date.parse(next.at) - gaveUpAt
       console.log(`[antech-v6-scenario] held status poll given up on after ${held.ms} ms, asked again ${askedAgainMs} ms later`)
       expect({ askedAgainMs, withinASecond: askedAgainMs >= 0 && askedAgainMs <= 1_000 }).toEqual({ askedAgainMs, withinASecond: true })
-    }, NEGATIVE_WAIT_MS + HOLD_MS + ORDER_ACK_WAIT_MS + 30_000)
+    }, POLL_WAIT_MS + HOLD_MS + ORDER_ACK_WAIT_MS + 30_000)
   })
 
   /* ---- tripwires ----
@@ -3543,7 +3558,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
           })
 
           /* The worker's next ticks meet it on the feeds the polls read. */
-          polls = await pollUntil(revocationNow, pollsRefused, NEGATIVE_WAIT_MS, 500)
+          polls = await pollUntil(revocationNow, pollsRefused, POLL_WAIT_MS, 500)
 
           /* The old token is refused, in the envelope the mock answers a token it does not take
            * with; a token from a login made now is accepted. */
@@ -3595,7 +3610,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
 
         /* Disarmed, the polls run again: the order placed in the window is acknowledged. */
         await waitForOrderAck(requisitionId)
-      }, NEGATIVE_WAIT_MS + ORDER_ACK_WAIT_MS + 30_000)
+      }, POLL_WAIT_MS + ORDER_ACK_WAIT_MS + 30_000)
 
       it('a revocation answered 500 is not taken for a stale token: nothing logs in again, and the placement fails with the provider\'s wording', async () => {
         /* The status is the revocation's parameter. `withAuthentication` logs in again on a 401 only,
@@ -3621,7 +3636,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
           await pollUntil(
             revocationNow,
             (now) => (now?.refused.getStatusLabOrder ?? 0) >= 1 && (now?.refused.getAllResults ?? 0) >= 1,
-            NEGATIVE_WAIT_MS,
+            POLL_WAIT_MS,
             500,
           )
           revocation = await disarmRevocation(armed.id)
@@ -3642,7 +3657,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
         }).toEqual({ status: 500, placementRefused: 1, labOrderFeedRefused: true, resultsFeedRefused: true, logins: 0 })
         /* The provider never took the order. */
         expect((await mock.get(`/__control__/orders/${encodeURIComponent(requisitionId)}`)).status).toBe(404)
-      }, NEGATIVE_WAIT_MS + 30_000)
+      }, POLL_WAIT_MS + 30_000)
 
       it.failing('the integration logs in again when Antech stops accepting its token, and both polls deliver again', async () => {
         /* EXPECTED: when Antech refuses the cached token with a 401, the next orders poll and the
@@ -3739,7 +3754,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
             expectOk<{ getStatusLabOrder: number }>(await mock.get('/__control__/calls'), 'read the mock call counters')
               .getStatusLabOrder
           const pollsAfter = await ordersPolls()
-          await pollUntil(ordersPolls, (polls) => polls >= pollsAfter + 2, NEGATIVE_WAIT_MS, 500)
+          await pollUntil(ordersPolls, (polls) => polls >= pollsAfter + 2, POLL_WAIT_MS, 500)
           revocation = await disarmRevocation(armed.id)
         } finally {
           await disarmRevocation(armed.id)
@@ -3753,7 +3768,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
           logins,
           refused: revocation?.refused,
         }).toEqual({ pollsRefused: true, oneOrTwoLogins: true, logins, refused: revocation?.refused })
-      }, ORDER_ACK_WAIT_MS + NEGATIVE_WAIT_MS * 2 + COMPLETION_WAIT_MS * 2 + 30_000)
+      }, ORDER_ACK_WAIT_MS + NEGATIVE_WAIT_MS + POLL_WAIT_MS + COMPLETION_WAIT_MS * 2 + 30_000)
     })
 
     describe('a placement that outlasts dmi-api\'s wait for the engine (nominal-systems/dmi-api#365)', () => {
@@ -3808,6 +3823,17 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
           .map((order) => ({ status: order.status, externalId: order.externalId ?? null }))
       }
 
+      it('the hold past the engine timeout ends inside the integration\'s HTTP timeout, as the tripwire below needs', () => {
+        /* Checked here and not in the tripwire: an error thrown there would read as its defect still
+         * being there, and the tripwire would stay green whatever a fix did. */
+        if (!(HOLD_PAST_MS < HTTP_TIMEOUT_MS)) {
+          throw new Error(
+            `ENGINE_RESPONSE_TIMEOUT (${engineTimeoutMs} ms) leaves no room for a hold the integration outwaits: ` +
+              `the hold is ${HOLD_PAST_MS} ms and its HTTP timeout ${HTTP_TIMEOUT_MS} ms (HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS)`,
+          )
+        }
+      })
+
       it('a placement held under the engine timeout is answered late and placed: SUBMITTED, with the id the provider has', async () => {
         /* The positive twin of the tripwire below: the hold path is live, the held answer reaches the
          * integration and dmi-api, and the order is found at both ends by its pet's name. */
@@ -3844,12 +3870,6 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
          * Held for the engine timeout and 3 s, then answered; the test waits for the answer to go out
          * before it disarms (disarming would destroy it), and then gives dmi-api a few polls to put
          * things right. The test before this one is its positive twin. */
-        if (HOLD_PAST_MS >= HTTP_TIMEOUT_MS) {
-          throw new Error(
-            `ENGINE_RESPONSE_TIMEOUT (${engineTimeoutMs} ms) leaves no room for a hold the integration outwaits: ` +
-              `its HTTP timeout is ${HTTP_TIMEOUT_MS} ms (HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS)`,
-          )
-        }
         const name = petName('Heldtrip')
         const { result: response } = await withFault(
           { key: 'placeOrder', fault: 'hold', delayMs: HOLD_PAST_MS },

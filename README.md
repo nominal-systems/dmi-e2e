@@ -70,7 +70,7 @@ That does the whole thing from a clean state:
 5. Run the scenarios, one file at a time (`maxWorkers: 1`): they share one database, one event
    stream and one `seq` counter, and must not race.
 6. Stop dmi-api (and any dmi-api a scenario started again; see "Service control") and
-   `docker compose down -v`.
+   `docker compose down -v --timeout 0`: the stack is deleted, so nothing in it needs a clean stop.
 
 Faster iteration:
 
@@ -1048,7 +1048,7 @@ defaults are slot 0's: under `HARNESS_SLOT=n` each is 10 × n higher.
 | `HARNESS_ANTECH_V6_PIMS_IDENTIFIER` | `HRN` | antech-v6 only. The 3–4 character PIMS identifier the integration requires and builds into generated accession ids. |
 | `HARNESS_ANTECH_V6_USERNAME` / `_PASSWORD` / `_CLINIC_ID` / `_LAB_ID` | `harness-user` / `harness-pass` / `900001` / `1` | antech-v6 only. Dummy integration options; the mock never authenticates for real, but it refuses a clinic it is not provisioned for (`ANTECH_V6_MOCK_CLINIC_ID` on the mock side, same default). `labId` is a **string** here — dmi-api declares it so, unlike classic antech's integer `LabId`. |
 | `HARNESS_ANTECH_V6_POLL_MS` | `3000` | antech-v6 only. The engine's `ANTECH_V6_POLLING_INTERVAL_MS` (60 s by default), dialled down so the loop closes quickly. |
-| `HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS` | `20000` | antech-v6 only. The integration's `ANTECH_V6_HTTP_TIMEOUT_MS` (60 s by default), dialled down so that the test of a status poll held past it waits 22 s, not 62 s. It has to stay above dmi-api's `ENGINE_RESPONSE_TIMEOUT` plus 3 s (13 s here), the hold of the engine-timeout tests, which refuse to run otherwise. Like `HARNESS_IDEXX_REPLICAS`, the test reads it from its own environment. |
+| `HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS` | `20000` | antech-v6 only. The integration's `ANTECH_V6_HTTP_TIMEOUT_MS` (60 s by default), dialled down so that the test of a status poll held past it takes about 21 s, not 61 s. It has to stay above dmi-api's `ENGINE_RESPONSE_TIMEOUT` plus 3 s (13 s here), the hold of the engine-timeout tests: a test before them goes red otherwise, naming both. Like `HARNESS_IDEXX_REPLICAS`, the test reads it from its own environment. |
 | `HARNESS_WISDOM_PANEL_MOCK_PORT` | `3016` | wisdom-panel only. Host port for the wisdom-panel mock (its `/__control__` plane and `/status`). |
 | `HARNESS_WISDOM_PANEL_MOCK_URL` | `http://$HARNESS_HOST:3016` | wisdom-panel only. Host-facing mock base URL the scenario drives. |
 | `HARNESS_WISDOM_PANEL_BASE_URL` | `http://wisdom-panel-mock:3000` | wisdom-panel only. Compose-network base URL stored in the provider config: the integration appends `/oauth/token`, `/api/v1/kits`, `/api/voyager/pet` etc. Never point at a live Wisdom Panel host. |
