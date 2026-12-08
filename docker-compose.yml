@@ -404,6 +404,8 @@ services:
       REDIS_PORT: '6379'
       ANTECH_V6_POLLING_INTERVAL_MS: '${HARNESS_ANTECH_V6_POLL_MS:-3000}'
       WISDOM_PANEL_POLLING_INTERVAL_MS: '${HARNESS_WISDOM_PANEL_POLL_MS:-3000}'
+      # 5 minutes by default; the wisdom-panel tests refuse tokens seconds apart.
+      WISDOM_PANEL_TOKEN_INVALIDATION_COOLDOWN_MS: '${HARNESS_WISDOM_PANEL_TOKEN_COOLDOWN_MS:-1000}'
       STATSIG_ENABLED: 'false'
       # dmi-engine-common logs every outbound provider request; the only diagnostic when a poll
       # fails silently.

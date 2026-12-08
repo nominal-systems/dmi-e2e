@@ -73,17 +73,18 @@
  *    well-meant `Accept: application/json` tidy-up in the integration is a red build rather than a
  *    production outage.
  *
- * 5. THE TOKEN IS CACHED FOR TEN DAYS AND NEVER REFRESHED ON A 401. OBSERVED: `expires_in` is
- *    3456000 s (40 days) and the integration caches the token for `expires_in x 0.25`. It never
- *    re-authenticates on a 401. So this mock honours every token it has ever issued for the life of
+ * 5. THE TOKEN IS CACHED FOR HOURS AND DROPPED ON A 401. OBSERVED: `expires_in` is 3456000 s
+ *    (40 days); the integration caches the token for `expires_in x 0.25`, capped at six hours, and
+ *    drops it when a call is refused with a 401 (at most once per cooldown per process), so the
+ *    next call logs in again. So this mock honours every token it has ever issued for the life of
  *    the process — an expiring mock token would break the loop for a reason the vendor would not
  *    produce — and it has two ways to stop honouring them, both control-plane switches, both
  *    answering a refused call with the dialect's own refusal of a bad token (detail 3):
  *      - `POST /__control__/bearer {"accept": false}` refuses EVERY bearer, the tokens issued so far
  *        and any a login issues while it is off, with a 401. Switching it back on makes the SAME
- *        tokens valid again, because the engine will never come back for new ones. It stages a
- *        vendor that refuses whatever it is shown, so a new login would not help either: the audit
- *        tripwire and the test that the polls resume use it.
+ *        tokens valid again, the one the engine holds included. It stages a vendor that refuses
+ *        whatever it is shown, so a new login would not help either: the audit test and the test
+ *        that the polls resume use it.
  *      - `POST /__control__/revocation` (an empty body) refuses the tokens issued BEFORE it, with a
  *        401, and accepts every token a login issues after it. That is what Wisdom did on
  *        2026-11-23 after a maintenance, OBSERVED IN PRODUCTION
@@ -100,8 +101,8 @@
  *        only while it is that arming, so a test whose cleanup runs late cannot disarm a later
  *        test's revocation; with no id the disarm takes whatever is armed, which only the sweep after
  *        each test does. Disarming makes the revoked tokens good again — a harness rule, not a
- *        provider one: the integration keeps its token for ten days, and a test that ended with an
- *        engine process still holding a refused token would leave every later test's polls failing.
+ *        provider one: a test that ended with an engine process still holding a refused token, its
+ *        cooldown still running, would leave later tests' polls failing.
  *    A token both switches refuse is answered, and counted, as the revocation's.
  *
  * 6. ACKNOWLEDGE IS A FILTER, NOT A DELETE, AND THE TWO CHANNELS ARE INDEPENDENT. OBSERVED: an
@@ -1773,9 +1774,8 @@ async function handleControlBearer (req, res) {
   const body = await readJson(req)
   if (typeof body.accept !== 'boolean') return controlError(res, 'accept must be a boolean')
   state.acceptBearers = body.accept
-  /* The tokens are NOT cleared: the integration caches its token for ten days and never
-   * re-authenticates, so switching acceptance back on has to make the SAME tokens work again or the
-   * loop could never recover. See load-bearing detail 5. */
+  /* The tokens are NOT cleared: switching acceptance back on makes the SAME tokens work again, the
+   * one the engine holds included, as a vendor that recovers would. See load-bearing detail 5. */
   log(`bearer acceptance ${body.accept ? 'restored' : 'revoked'} (${state.tokens.size} token(s) still known)`)
   sendJson(res, 200, { accept: state.acceptBearers, knownTokens: state.tokens.size })
 }
