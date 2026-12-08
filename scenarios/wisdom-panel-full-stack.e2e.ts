@@ -30,7 +30,7 @@ import { tripwire } from '../src/tripwire'
  *    and `dmi-engine-worker` runs those jobs against the mock. So a kit is activated by one process
  *    and polled by the other, through Redis. The token-count test below is the sharpest proof that
  *    both are live: the mock issues exactly one token per process, because the integration caches a
- *    token in-process for ten days.
+ *    token in-process (for up to six hours) and replaces it only when the vendor refuses it with a 401.
  *
  * 3. RECONCILIATION IS externalId-ONLY, the zoetis shape. `mapWisdomPanelResult` attaches no
  *    `.order` to a result, so dmi-api's patient-matching guard
@@ -142,7 +142,7 @@ const KIT_PROBE_PENDING = 'WPKIT-P006'
 const KIT_BATCH_BEFORE = 'WPKIT-P007'
 const KIT_BATCH_NAMELESS_OWNER = 'WPKIT-P008'
 const KIT_BATCH_AFTER = 'WPKIT-P009'
-/* The token-revocation tripwire's two provider-side kits: one that becomes an order before the
+/* The token-revocation test's two provider-side kits: one that becomes an order before the
  * revocation and gets its result set after it (the results feed), and one activated after it (the
  * kits feed). */
 const KIT_REVOCATION_RESULT = 'WPKIT-P010'
@@ -874,8 +874,8 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
     }, 30_000)
 
     it('the two engine processes hold separate tokens, and nothing makes either fetch another', async () => {
-      /* The integration caches its token per username IN PROCESS for `expires_in * 0.25` — ten days
-       * at the vendor's 40-day expiry — and never re-authenticates. So a token is, in effect, a
+      /* The integration caches its token per username IN PROCESS for `expires_in * 0.25`, capped at
+       * six hours, and logs in again only after a 401 drops it. So a token is, in effect, a
        * fingerprint of the engine process that minted it, and the two roles must hold DIFFERENT
        * ones: the `worker` authenticated for its polls (which carry `filter[unacknowledged]`) and
        * the `api` process for the service list in the previous test (`filter[activated]`). Two
@@ -884,11 +884,10 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
        * the Redis handoff.
        *
        * The COUNT is deliberately not pinned at two. Both of a process's Bull queues start on the
-       * same tick and `authenticate` has no in-flight de-duplication, so two concurrent cache
-       * misses can each mint a token — a real property of the integration, not a harness artefact,
-       * and one the vendor would see as a duplicate login rather than as an error. What IS pinned
-       * is the thing that matters: every login is accounted for by one of the two processes, and
-       * nothing afterwards triggers another. */
+       * same tick; `authenticate` shares one login between concurrent cache misses, but a count
+       * would also pin when each process first logs in, which is not what this test is about. What
+       * IS pinned is the thing that matters: every login is accounted for by one of the two
+       * processes, and nothing afterwards triggers another. */
       const before = await mockCalls()
 
       const tokensOn = (predicate: (call: MockCall) => boolean): Set<string> =>
@@ -927,8 +926,8 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
       expect([...bearers].every((token) => before.tokens.includes(token))).toBe(true)
 
       /* And the cache really holds: several more poll ticks, dozens more requests, no new token.
-       * This is the same property the re-authentication tripwire at the bottom rests on — there it
-       * is a defect, because a 401 does not break the cache either. */
+       * The re-authentication tests at the bottom rest on the same property: only a 401 replaces
+       * the token. */
       await new Promise((resolve) => setTimeout(resolve, POLL_MS * 3))
       expect((await mockCalls()).counters.login).toBe(before.counters.login)
     }, 60_000)
@@ -1076,8 +1075,8 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
        * `raw_data` and stored by dmi-api. Asserting BOTH records is a positive check on three
        * things at once: the interceptor ran, its `extractAccessionIds` found the kit code on each
        * path (the request body on the pet POST, `data[].attributes.code` on the kits page), and the
-       * integration id travelled with the call. It is also the positive twin of the audit tripwire
-       * at the bottom of this file, which shows the same interceptor dropping an ERROR response. */
+       * integration id travelled with the call. It is also the positive twin of the audit test at
+       * the bottom of this file, which shows the same interceptor recording an ERROR response. */
       const records = await pollUntil(
         async () =>
           expectOk<{ data: Array<{ url: string, status: number, method: string, accessionIds?: string[], provider: string }> }>(
@@ -2406,12 +2405,7 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
    * relax the assertion.
    *
    * Each is paired with a positive that proves the mechanism is live, and each cleans up in a
-   * `finally` so the tests after it are unaffected. Three tests here POISON THE POLLS while they
-   * run, by making the mock refuse the engine's tokens, and a failed Bull job is retried three times
-   * with exponential backoff, so that backlog has to drain before anything else can be believed: the
-   * audit tripwire is followed by the test that proves the polls resume, the revocation's positive
-   * twin ends by proving the same, and the token-revocation tripwire, which has nothing after it,
-   * comes LAST. */
+   * `finally` so the tests after it are unaffected. */
   describe('tripwires: behaviours the loop should have and does not', () => {
     tripwire('dmi-api#378', 'POST /admin/refs/sync/<provider> stores the reference data it fetched', async () => {
       /* EXPECTED: the admin ref sync fetches the provider's species/breeds/sexes (it does — the
@@ -2469,26 +2463,30 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
       }
       expect(codes).not.toContain('ideal_weight_result')
     }, 30_000)
+  })
 
-    tripwire('dmi-engine-common#29', 'a provider error on the orders poll is recorded in the audit trail', async () => {
-      /* EXPECTED: when the provider answers a poll with an error, the failure is stored as an
-       * external request with that status, so an operator can see what the provider said. ACTUAL:
-       * no record appears at all, and the vendor's own `Permission Denied / The access token is
-       * invalid` is destroyed before anything can read it.
-       *
-       * `dmi-engine-common`'s `AxiosInterceptor` calls `handleResponse` on its REJECTION path with
-       * no `filter()` and no try/catch, so `extractAccessionIds` is handed the error body — and the
-       * wisdom-panel implementation does `body.data.forEach(...)` on the kits branch, unguarded, on
-       * a body whose only key is `errors`. The TypeError is thrown from inside the LOGGING
-       * interceptor, so the audit record is never written and the exception that finally reaches
-       * `getKits`' catch is the TypeError rather than the provider's 401. This case is
-       * nominal-systems/dmi-engine-common#29's (its comment of 2026-09-30):
-       * nominal-systems/dmi-engine-common#33 fixed it on that repo's `main`, and #29 stays open until
-       * dmi-engine runs a release with the fix. This test fires then.
+  /* ---- a refused token ----
+   *
+   * Regression guards, tripwires until nominal-systems/dmi-engine-common#33 and
+   * nominal-systems/dmi-engine-wisdom-panel-integration#53 were fixed. Three tests here POISON THE
+   * POLLS while they run, by making the mock refuse the engine's tokens, and a failed Bull job is
+   * retried three times with exponential backoff, so that backlog has to drain before anything else
+   * can be believed: the audit test is followed by the test that proves the polls resume, the
+   * revocation's positive twin ends by proving the same, and the re-authentication test, which has
+   * nothing after it, comes LAST. So this block stays at the end of the file. */
+  describe('a refused token', () => {
+    it('a provider error on the orders poll is recorded in the audit trail', async () => {
+      /* When the provider answers a poll with an error, the failure is stored as an external
+       * request with that status, so an operator can see what the provider said (here the vendor's
+       * own `Permission Denied / The access token is invalid`). Until
+       * nominal-systems/dmi-engine-common#33, the fix for nominal-systems/dmi-engine-common#29's case
+       * (its comment of 2026-09-30), `dmi-engine-common`'s `AxiosInterceptor` handed the
+       * error body to `extractAccessionIds` on its rejection path, the wisdom-panel implementation
+       * threw on a body with no `data`, and the TypeError replaced both the audit record and the
+       * provider's 401 on its way to `getKits`. A regression guard for both now.
        *
        * The positive twin is the audit test in the activation section, which finds the 200 kits
-       * page recorded with its accession id — so the interceptor demonstrably works on the success
-       * path and it is the error path alone that loses the record. */
+       * page recorded with its accession id. */
       const failedRecords = async (): Promise<Array<{ url: string, status: number }>> =>
         expectOk<{ data: Array<{ url: string, status: number, createdAt: string }> }>(
           await admin.get('/admin/external-requests', {
@@ -2503,9 +2501,8 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
       expect(await failedRecords()).toHaveLength(0)
 
       try {
-        /* "Revocation" is a control-plane switch rather than a new credential, because the
-         * integration caches its token for ten days and never re-authenticates: the mock keeps the
-         * tokens it issued and simply stops accepting them. */
+        /* Every bearer refused, including any a new login gets: the polls fail for as long as the
+         * switch is off, whatever the integration does about the 401. */
         expectOk(await mock.post('/__control__/bearer', { accept: false }), 'revoke bearer acceptance at the mock')
 
         const records = await pollUntil(failedRecords, (data) => data.length > 0, NEGATIVE_WAIT_MS, 1_000)
@@ -2515,13 +2512,15 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
       }
     }, NEGATIVE_WAIT_MS + 60_000)
 
-    it('the polls resume once the provider accepts its tokens again, with no new login', async () => {
-      /* The cleanup of the tripwire above, asserted rather than assumed — and the proof that the
-       * mock's revocation switch models the vendor rather than breaking the loop. The SAME tokens
-       * have to start working again, because the engine will never come back for new ones: an
-       * integration that had to re-authenticate would be stuck for ten days against the real
-       * server. A fresh provider-side kit is delivered as an order, which can only happen if the
-       * kits poll is running end to end again. */
+    it('the polls resume once the provider accepts its tokens again, with at most one new login per engine process', async () => {
+      /* The cleanup of the test above, asserted rather than assumed — and the proof that the mock's
+       * bearer switch models the vendor rather than breaking the loop. A fresh provider-side kit is
+       * delivered as an order, which can only happen if the kits poll is running end to end again.
+       * The 401s the polls met dropped the worker's token, so the first poll after the switch may
+       * log in once, and then the new token holds. The integration shares one login between
+       * concurrent cache misses, so one that never reused its token would log in about once per
+       * poll tick, not once per call: it passes the bound while the order arrives, and is caught by
+       * the poll ticks that follow. */
       const loginsBefore = (await mockCalls()).counters.login
 
       const kit = await provisionKit({
@@ -2547,7 +2546,16 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
       /* `processing` is the third of the three stages that map to PARTIAL. */
       expect(found.status).toBe('PARTIAL')
 
-      expect((await mockCalls()).counters.login).toBe(loginsBefore)
+      /* At most one new login for each of the two engine processes, `api` and `worker`… */
+      const loginsAtTheOrder = (await mockCalls()).counters.login
+      const newLogins = loginsAtTheOrder - loginsBefore
+      expect({ newLogins, atMostOnePerProcess: newLogins <= 2 }).toEqual({ newLogins, atMostOnePerProcess: true })
+
+      /* …and none once the token is accepted again: several more poll ticks, no new token. */
+      await new Promise((resolve) => setTimeout(resolve, POLL_MS * 3))
+      expect({ loginsOverThreeMorePollTicks: (await mockCalls()).counters.login - loginsAtTheOrder }).toEqual({
+        loginsOverThreeMorePollTicks: 0,
+      })
     }, ORDER_WAIT_MS + 60_000)
 
     describe('a token Wisdom revokes (nominal-systems/dmi-engine-wisdom-panel-integration#53)', () => {
@@ -2579,13 +2587,14 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
       }
 
       it('a revocation refuses the tokens issued before it on the feeds and at activation, accepts a token issued after it, and disarmed the polls resume', async () => {
-        /* The positive twin of the tripwire below, which cannot tell "never recovers" from "the
-         * revocation never reached the polls". The mock's revocation (its header, load-bearing
+        /* The positive twin of the test below, whose failure alone cannot tell "never recovers" from
+         * "the revocation never reached the polls". The mock's revocation (its header, load-bearing
          * detail 5) refuses the tokens issued before it and accepts every later one, as Wisdom did on
-         * 2026-11-23. Shown here: the worker's polls are refused (on both feeds today; see
-         * pollsRefused); the token this scenario minted at setup is refused in the vendor's JSON:API
-         * 401 while one minted now is accepted; an activation through dmi-api is refused at the
-         * provider, today with the sentence production logged for every activation of that outage
+         * 2026-11-23. Shown here: the worker's polls are refused (on both feeds, or on one when the
+         * worker's new login spares the other; see pollsRefused); the token this scenario minted at
+         * setup is refused in the vendor's JSON:API 401 while one minted now is accepted; an
+         * activation through dmi-api is refused at the provider, with the sentence production logged
+         * for every activation of that outage
          * (nominal-systems/dmi-engine-wisdom-panel-integration#53); and once the revocation is
          * disarmed the polls are answered again. */
         /* Both engine processes hold a token the revocation will refuse, as they do after any
@@ -2667,11 +2676,11 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
           body: { errors: [{ title: 'Permission Denied', detail: 'The access token is invalid', code: 401, status: '401' }] },
         })
         expect(newStatus).toBe(200)
-        /* The activation fails either way; what the provider said is one of two sentences. Today
-         * nothing logs in again, and it is the sentence production logged for every activation of
-         * the outage. An integration that logs in again on a 401 and retries, one of the fixes the
-         * issue discusses, gets past the revocation, and the kit, which the mock does not hold, is
-         * refused for itself: a sentence only a token issued after the revocation reaches. */
+        /* The activation fails either way; what the provider said is one of two sentences. The
+         * integration drops a refused token but does not retry the call, so it is the sentence
+         * production logged for every activation of the outage. One that logged in again and retried
+         * would get past the revocation, and the kit, which the mock does not hold, would be refused
+         * for itself: a sentence only a token issued after the revocation reaches. */
         expect(activation).toEqual({
           ok: false,
           status: activation.status,
@@ -2681,8 +2690,8 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
           'WIS_VOY__001: You do not have permission to access these records. Must have a valid token.',
           `WIS_VOY__105: Failed: Kit ${KIT_NOT_HELD} could not be found.`,
         ]).toContain((activation.errors as string[])[2])
-        /* Refused once at activation; and the one login in the window is this test's own, though a
-         * fixed integration would add its own, so only the floor is pinned. */
+        /* Refused once at activation; and at least the one login in the window that is this test's
+         * own: the engine adds its own once a refusal drops its token, so only the floor is pinned. */
         expect({ activationRefused: revocation?.refused.createPet, loggedIn: (revocation?.logins ?? 0) >= 1 }).toEqual({
           activationRefused: 1,
           loggedIn: true,
@@ -2702,32 +2711,28 @@ describe('wisdom-panel full-stack (Wisdom Panel mock)', () => {
         expect({ kitsPollsAnswered200AfterTheDisarm: resumed.length > 0 }).toEqual({ kitsPollsAnswered200AfterTheDisarm: true })
       }, NEGATIVE_WAIT_MS + ORDER_WAIT_MS + 60_000)
 
-      tripwire('dmi-engine-wisdom-panel-integration#53', 'the integration logs in again when the provider revokes its token, and both polls resume', async () => {
-        /* EXPECTED: when Wisdom refuses the token the engine holds with a 401, as it did from
-         * 2026-11-23 after a maintenance, the integration obtains a new one and both polls are read
-         * again: a kit activated at the provider after the revocation becomes an order (the kits
-         * feed), and a result set released for an older kit reaches dmi-api as a FINAL report (the
-         * result-sets feed). ACTUAL: no new token is ever asked for, so nothing is delivered for as
-         * long as the token stays refused — up to the ten days it is cached for. In production that
-         * lasted more than a day, until the engine was restarted.
+      it('the integration logs in again when the provider revokes its token, and both polls resume', async () => {
+        /* When Wisdom refuses the token the engine holds with a 401, as it did from 2026-11-23 after
+         * a maintenance, the integration drops it and logs in again, and both polls are read again:
+         * a kit activated at the provider after the revocation becomes an order (the kits feed), and
+         * a result set released for an older kit reaches dmi-api as a FINAL report (the result-sets
+         * feed). Before nominal-systems/dmi-engine-wisdom-panel-integration#53 was fixed the token
+         * stayed cached for ten days and nothing removed it on a refusal; in production nothing was
+         * delivered for more than a day, until the engine was restarted. The polls can see the 401
+         * only since nominal-systems/dmi-engine-common#33, which keeps the provider's error on the
+         * interceptor's rejection path.
          *
-         * WHY: `authenticate` caches the token per username for `expires_in * 0.25`, and the vendor's
-         * `expires_in` is 3 456 000 seconds — 40 days OBSERVED, so a 10-day cache — and nothing
-         * anywhere removes that entry when a call is refused. And with the dmi-engine-common that
-         * dmi-engine resolves (1.7.0) the polls could not tell a refused token anyway: the logging
-         * interceptor hands the 401's body to `extractAccessionIds`, which calls `body.data.forEach`
-         * (kits) and `body.included.forEach` (result sets) on it, and the TypeError that replaces the
-         * 401 reaches the poll as a 500. A fix that reacts to a 401 therefore needs a dmi-engine-common
-         * release carrying nominal-systems/dmi-engine-common#33 as well. Tracked in
-         * nominal-systems/dmi-engine-wisdom-panel-integration#53, which discusses the fix (a shorter
-         * cache, a new login on a 401, or both). This test gives the integration seconds to recover,
-         * not hours, so only a new login on a 401 flips it: a shorter cache alone (the issue suggests 3
-         * or 6 hours) does not expire inside the test, and leaves it failing.
+         * The integration drops a refused token at most once per cooldown per process (five minutes
+         * by default), so that a vendor that refuses every new token too costs one login per window
+         * rather than one per call. The tests before this one refuse tokens seconds earlier, so the
+         * harness dials the cooldown down (HARNESS_WISDOM_PANEL_TOKEN_COOLDOWN_MS): at the default,
+         * the cooldown they started would still be running here. This test gives the integration
+         * seconds to recover, so a shorter cache alone would not pass it either.
          *
          * The mock refuses the tokens issued before the revocation and accepts every later one, so a
-         * new login would recover the loop within a poll. The test before this one is its positive
-         * twin. LAST, because the polls it fails are retried three times each with exponential
-         * backoff and the backlog has to drain. */
+         * new login recovers the loop within a poll. The test before this one is its positive twin.
+         * LAST, because the polls it fails are retried three times each with exponential backoff and
+         * the backlog has to drain. */
         const older = await provisionKit({
           code: KIT_REVOCATION_RESULT,
           hospitalNumber: env.wisdomPanel.hospitalNumber,

@@ -416,8 +416,9 @@ engine over MQTT) against a real provider loop. Which loop is picked by `HARNESS
   The mock refuses bearers in two ways (load-bearing detail 5 in its header).
   `POST /__control__/bearer {"accept": false}` refuses every bearer, the tokens issued already and
   any a login issues meanwhile, with a 401, and switched back on it accepts the same tokens again: a
-  vendor that refuses whatever it is shown. The audit tripwire uses it, and the test after it shows
-  the polls resuming with no new login. `POST /__control__/revocation`, with an empty body, refuses
+  vendor that refuses whatever it is shown. The audit test uses it, and the test after it shows
+  the polls resuming with at most one new login per engine process. `POST /__control__/revocation`,
+  with an empty body, refuses
   only the tokens issued before it, with a 401, and accepts every later one, which is what Wisdom
   did from 2026-11-23
   ([dmi-engine-wisdom-panel-integration#53](https://github.com/nominal-systems/dmi-engine-wisdom-panel-integration/issues/53)):
@@ -428,15 +429,17 @@ engine over MQTT) against a real provider loop. Which loop is picked by `HARNESS
   `GET /__control__/revocation` and on the call log, until `DELETE /__control__/revocation?id=<id>`
   disarms it and answers with the final counts. As on the antech-v6 mock, arming it answers with its
   `id`, a disarm by id takes it only while that arming is the one armed, and with no id, which only
-  the sweep after each test uses, whatever is armed. Disarming makes the refused tokens good again:
-  the integration caches its token for ten days. Each call-log entry records the status it was
-  answered with. The loop shows the revocation refusing both feeds and an activation and accepting
-  a token issued after it, and pins, as a tripwire, that the integration never logs in again, so
-  that neither feed is read until the revocation is lifted. The revocation always refuses with 401, and takes no options: a
-  body that names any, a `status` say, is refused with a 400 naming what it takes. No test here
-  stages another status, because nothing the integration does today depends on it (it logs in again
-  on none, and with dmi-engine-common 1.7.0 its polls see a 500 whatever the vendor answered); a
-  status option comes with the first test that needs another.
+  the sweep after each test uses, whatever is armed. Disarming makes the refused tokens good again,
+  so a test that ends with an engine process still holding one cannot leave later tests' polls
+  failing. Each call-log entry records the status it was answered with. The loop shows the
+  revocation refusing both feeds and an activation and accepting a token issued after it, and the
+  integration logging in again on the 401 so that both feeds are read again. The engine drops a
+  refused token at most once per cooldown per process (5 minutes by default) and the tests here
+  refuse tokens seconds apart, so the harness dials the cooldown down
+  (`HARNESS_WISDOM_PANEL_TOKEN_COOLDOWN_MS`). The revocation always refuses with 401, and takes no
+  options: a body that names any, a `status` say, is refused with a 400 naming what it takes. No
+  test here stages another status, because only a 401 makes the integration log in again; a status
+  option comes with the first test that needs another.
 
 ```bash
 # idexx (default): builds the mock image (no token) + the idexx integration image (needs a GitHub
@@ -1052,6 +1055,7 @@ defaults are slot 0's: under `HARNESS_SLOT=n` each is 10 × n higher.
 | `HARNESS_WISDOM_PANEL_USERNAME` / `_PASSWORD` / `_ORGANIZATION_UNIT_ID` | `harness-user` / `harness-pass` / `harness-org-unit` | wisdom-panel only. Dummy **provider-configuration** values (this provider keeps its credentials on the org-level configuration, the inverse of the others); the mock never authenticates for real but refuses any other username/password (an RFC 6749 `invalid_grant`) or organization unit. Passed through to the mock as `WISDOM_PANEL_MOCK_*`. |
 | `HARNESS_WISDOM_PANEL_HOSPITAL_NAME` / `_HOSPITAL_NUMBER` / `_HOSPITAL_PHONE` | `Harness Animal Hospital` / `700001` / `555-0100` | wisdom-panel only. Dummy integration options — the clinic's identity as the provider knows it. The hospital number is the filter key of both polls and is sent on every activation; the mock scopes its feeds by it. |
 | `HARNESS_WISDOM_PANEL_POLL_MS` | `3000` | wisdom-panel only. The engine's `WISDOM_PANEL_POLLING_INTERVAL_MS` (10 min by default), dialled down so the loop closes quickly. |
+| `HARNESS_WISDOM_PANEL_TOKEN_COOLDOWN_MS` | `1000` | wisdom-panel only. The engine's `WISDOM_PANEL_TOKEN_INVALIDATION_COOLDOWN_MS` (5 min by default), the shortest time between two invalidations of a refused token in one engine process. Dialled down because the loop's tests refuse tokens seconds apart, and at the default the last of them could not log in again. |
 | `HARNESS_ZOETIS_MOCK_PORT` | `3014` | zoetis only. Host port for the Zoetis mock (its `/__control__` plane and `/status`). |
 | `HARNESS_ZOETIS_MOCK_URL` | `http://$HARNESS_HOST:3014` | zoetis only. Host-facing mock base URL the scenario drives. |
 | `HARNESS_ZOETIS_BASE_URL` | `http://zoetis-mock:3000` | zoetis only. Compose-network base URL stored in the provider config; the integration appends `/vetsync/v1/<endpoint>` to it. Never point at a live Zoetis host. |
