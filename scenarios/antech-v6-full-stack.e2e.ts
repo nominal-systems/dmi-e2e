@@ -1521,6 +1521,45 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       expect(received.orderCodes).toEqual([referenceLabCode])
     }, 60_000)
 
+    it('the engine logs the pre-order by its ClinicAccessionID, and no log line prints its link with the access token', async () => {
+      /* The integration used to log each pre-order as `Antech V6 pre-order placed. Finalize it at:
+       * <submissionUri>`, and the link ends in the token the placement login returned, so every
+       * pre-order put a live Antech credential in the engine's log. Asked for in the review of
+       * https://github.com/nominal-systems/dmi-engine-antech-v6-integration/pull/89: log the
+       * ClinicAccessionID instead, which is enough to trace the order. The link itself keeps the
+       * token (the test above): the PIMS opens it, and the token is what signs the test guide in. */
+      const order = expectOk<{ submissionUri: string }>(
+        await org.api.get(`/orders/${draftOrderId}`),
+        'read the draft back',
+      )
+      const token = new URL(order.submissionUri).searchParams.get('accessToken') ?? ''
+      expect(token).not.toBe('')
+
+      /* Both engine processes, from their start. The integration logs the line before it answers
+       * the placement, so it is normally there already; waited for, because docker reads a
+       * container's output on its own schedule, and the log is read in full only once it is in. */
+      const placed = (line: string): boolean => line.includes('pre-order placed') && line.includes(draftRequisitionId)
+      const fromTheStart = Date.UTC(2000, 0, 1)
+      const lines = await pollUntil(
+        async () => (await Promise.all(['dmi-engine-api', 'dmi-engine-worker'].map(async (service) => await serviceLogs(service, fromTheStart)))).join('\n').split(/\r?\n/),
+        (all) => all.some(placed),
+        20_000,
+        500,
+      )
+      /* A failure prints the lines: the token masked in them, and the logger's colours taken out. */
+      const masked = (line: string): string => line.split(token).join('<the draft\'s token>').replace(/\u001b\[[0-9;]*m/g, '')
+
+      /* The pre-order is logged once, by its ClinicAccessionID. */
+      expect({ preOrderLines: lines.filter(placed).length }).toEqual({ preOrderLines: 1 })
+      expect(lines.find(placed)).toContain(`ClinicAccessionID=${draftRequisitionId}`)
+
+      /* THE POINT OF THIS TEST: neither that line nor any line that prints a test-guide link carries
+       * the token. Only those lines: with HTTP_DEBUG, which this harness sets on the engine, the
+       * shared HTTP layer prints each request's headers, the same token among them, and masking
+       * those is dmi-engine-common's (https://github.com/nominal-systems/dmi-engine-common/pull/32). */
+      expect(lines.filter((line) => (placed(line) || line.includes('/testGuide?')) && line.includes(token)).map(masked)).toEqual([])
+    }, 60_000)
+
     it('the draft is invisible to the status feeds and has no TRF, and dmi keeps it WAITING_FOR_INPUT', async () => {
       /* A pre-order enters NEITHER status feed and its requisition form does not exist — the
        * provider's own behaviour, and the reason the engine has no observable signal for the
