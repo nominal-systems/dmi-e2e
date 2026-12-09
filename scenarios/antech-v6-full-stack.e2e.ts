@@ -95,9 +95,13 @@ const COMPLETION_WAIT_MS = 60_000
 const ORDER_ACK_WAIT_MS = 45_000
 /* How long to wait before concluding that something did NOT happen: four polls. Used by the guard
  * that a COMPLETED order does not go back and by the two provider statuses that leave an order
- * SUBMITTED, each of which starts its wait once the poll it is about has been seen. And by the
- * tripwires, for the wait their defect makes run out: the state a fix would bring follows from the
- * next poll or the one after. */
+ * SUBMITTED, each of which starts its wait once the poll it is about has been seen: the mock has
+ * acknowledged the order at its new status. The rows that move an order give dmi-api
+ * STATUS_APPLIED_WAIT_MS from that same point, which is longer, but a positive spends it only on a
+ * red. Four polls are enough here because the integration emits the status before it acknowledges
+ * it: in those rows dmi-api had applied the status 7-10 ms before the mock recorded the
+ * acknowledgement (12 of 12, measured on one machine). And used by the tripwires, for the wait their
+ * defect makes run out: the state a fix would bring follows from the next poll or the one after. */
 const NEGATIVE_WAIT_MS = POLL_MS * 4
 /* How long to wait for the polls to reach something they are sure to reach, such as a fault or a
  * revocation armed on the feeds they read. Generous, since it ends as soon as they do. */
