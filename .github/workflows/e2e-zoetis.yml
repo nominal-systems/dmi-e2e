@@ -18,10 +18,8 @@ name: e2e-zoetis
 # mock, whose data is synthetic, and the mock builds even the URLs the integration POSTs back to
 # (the order-status `link href`s) from the request's own Host header.
 #
-# Note this suite is slower than the idexx one, for the same reason the antech-v3 one is: the zoetis
-# integration hardcodes both its Bull poll intervals to 30s with no env knob (unlike idexx's
-# IDEXX_*_POLLING_INTERVAL_MS), so the loop waits whole intervals rather than the ~3s the idexx run
-# is dialled down to.
+# The integration's Bull poll intervals (ZOETIS_*_POLLING_INTERVAL_MS, 30 s by default) are dialled
+# down to 3 s here, as idexx's are, so the loop does not wait out whole 30 s intervals.
 
 on:
   push:
@@ -164,8 +162,10 @@ jobs:
 
       # Paired with HARNESS_KEEP_UP above: the harness no longer tears itself down, so do it here.
       # `always()` so a failed run cleans up too (the runner is ephemeral, but leaving the volumes
-      # behind would poison a self-hosted one).
+      # behind would poison a self-hosted one). `--timeout 0`, as the harness's own teardown does: the
+      # stack is being deleted, and the mocks and the engines don't stop on SIGTERM, so compose would
+      # otherwise wait 10 s for each of them.
       - name: Tear down the stack
         if: always()
         working-directory: dmi-e2e
-        run: docker compose --profile zoetis down -v
+        run: docker compose --profile zoetis down -v --timeout 0

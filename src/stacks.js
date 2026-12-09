@@ -70,9 +70,10 @@ const stacks = {
       portVariable: 'HARNESS_ANTECH_V3_MOCK_PORT',
       defaultPort: 3013,
     },
-    /* The integration hardcodes its Bull poll interval to 30s with no env knob: a result can sit
-     * for a full tick before the engine picks it up, so the per-test budget absorbs a missed one
-     * rather than reading a healthy-but-slow loop as a hang. */
+    /* The scenario's waits are sized for the integration's default 30 s poll, which compose dials
+     * down to 3 s (HARNESS_ANTECH_V3_POLL_MS): against an integration older than its
+     * ANTECH_*_POLLING_INTERVAL_MS a result can sit for a full 30 s tick, so the per-test budget
+     * absorbs a missed one rather than reading a healthy-but-slow loop as a hang. */
     slowPoll: true,
   },
   zoetis: {
@@ -86,7 +87,7 @@ const stacks = {
       portVariable: 'HARNESS_ZOETIS_MOCK_PORT',
       defaultPort: 3014,
     },
-    /* Hardcoded 30s poll, as antech-v3. */
+    /* Waits sized for a 30 s poll, as antech-v3's (HARNESS_ZOETIS_POLL_MS). */
     slowPoll: true,
   },
   'antech-v6': {
