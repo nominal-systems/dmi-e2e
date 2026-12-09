@@ -79,8 +79,14 @@ import { closePool, query } from '../src/sql'
  * endpoint does — a BreedID that does not belong to its SpeciesID. A mock that substituted its own
  * values would make the forwarding assertions below pass against its own invention. */
 
-/* The compose profile's ANTECH_V6_POLLING_INTERVAL_MS. */
-const POLL_MS = 3_000
+/* The integration's poll interval, ANTECH_V6_POLLING_INTERVAL_MS, as the compose profile sets it:
+ * from HARNESS_ANTECH_V6_POLL_MS, 3000 when that is unset or empty. Read from this process's own
+ * environment, as the idexx scenario reads HARNESS_IDEXX_POLL_MS: a value in a slot tree's .env
+ * reaches compose but not the test. */
+const POLL_MS = Number(process.env.HARNESS_ANTECH_V6_POLL_MS || 3_000)
+if (!(Number.isInteger(POLL_MS) && POLL_MS > 0)) {
+  throw new Error(`HARNESS_ANTECH_V6_POLL_MS='${process.env.HARNESS_ANTECH_V6_POLL_MS}' is not an interval in milliseconds`)
+}
 
 /* Generous multiples of the poll interval rather than tight ones: the first tick only happens once
  * the integration's start event has been handled and the repeatable jobs scheduled, and the orders
@@ -101,7 +107,7 @@ const POLL_WAIT_MS = 20_000
  * environment, like HARNESS_IDEXX_HTTP_TIMEOUT_MS in the idexx scenario: a value in a slot tree's
  * .env reaches compose but not the test. */
 const HTTP_TIMEOUT_MS = Number(process.env.HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS || 20_000)
-if (!(HTTP_TIMEOUT_MS > 0)) {
+if (!(Number.isInteger(HTTP_TIMEOUT_MS) && HTTP_TIMEOUT_MS > 0)) {
   throw new Error(
     `HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS='${process.env.HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS}' is not a timeout in milliseconds`,
   )
@@ -3299,7 +3305,8 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
         throw new Error(
           `the held status poll was answered at the end of its ${HOLD_MS} ms hold: the integration did not give up on it ` +
             `at ${HTTP_TIMEOUT_MS} ms (HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS), so it does not take its timeout from ` +
-            'ANTECH_V6_HTTP_TIMEOUT_MS',
+            'ANTECH_V6_HTTP_TIMEOUT_MS, or HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS is set only in a .env file, which compose ' +
+            'reads and this test does not',
         )
       }
       expect(fired(fault)).toEqual({ hits: 1, outcomes: ['client-closed'] })

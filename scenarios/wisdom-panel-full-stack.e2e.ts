@@ -63,8 +63,14 @@ import { closePool, query } from '../src/sql'
  * implementation would refuse. A mock that substituted its own values would make the forwarding
  * assertions below pass against its own invention. */
 
-/* The compose profile's WISDOM_PANEL_POLLING_INTERVAL_MS (the engine's own default is 10 minutes). */
-const POLL_MS = 3_000
+/* The integration's poll interval, WISDOM_PANEL_POLLING_INTERVAL_MS (the engine's own default is 10
+ * minutes), as the compose profile sets it: from HARNESS_WISDOM_PANEL_POLL_MS, 3000 when that is
+ * unset or empty. Read from this process's own environment, as the idexx scenario reads
+ * HARNESS_IDEXX_POLL_MS: a value in a slot tree's .env reaches compose but not the test. */
+const POLL_MS = Number(process.env.HARNESS_WISDOM_PANEL_POLL_MS || 3_000)
+if (!(Number.isInteger(POLL_MS) && POLL_MS > 0)) {
+  throw new Error(`HARNESS_WISDOM_PANEL_POLL_MS='${process.env.HARNESS_WISDOM_PANEL_POLL_MS}' is not an interval in milliseconds`)
+}
 
 /* Generous multiples of the poll interval rather than tight ones: the first tick only happens once
  * the integration's start event has been handled and the repeatable jobs scheduled, and a failed

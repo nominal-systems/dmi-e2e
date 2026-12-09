@@ -1345,7 +1345,7 @@ async function handleControlScenario (req, res) {
 /* Disarm the scenario on `key`, whether or not one is armed: a test that holds a failure open (no
  * `once`) ends it here, and can do so again in a cleanup. */
 function handleControlDisarmScenario (req, res, params) {
-  const disarmed = state.scenarios[params.key] != null
+  const disarmed = Object.prototype.hasOwnProperty.call(state.scenarios, params.key)
   delete state.scenarios[params.key]
   sendJson(res, 200, { ok: true, disarmed, scenarios: Object.keys(state.scenarios) })
 }

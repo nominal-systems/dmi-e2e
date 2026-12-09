@@ -951,9 +951,10 @@ describe('zoetis full-stack (Zoetis mock)', () => {
         })
       }
 
-      /* The orders feed is the other array-shaped parse path. Both orders are placed milliseconds
-       * apart, so a feed should have carried both at once — but assert it rather than assume it, for
-       * the same reason as the batch above. */
+      /* The orders feed is the other array-shaped parse path. It serves every order whose status is
+       * not yet acknowledged, and the two orders change status close together twice: placed back to
+       * back, and completed by result seeds milliseconds apart. So a feed should have carried both at
+       * once — but assert it rather than assume it, for the same reason as the batch above. */
       const feeds = expectOk<{ maxOrdersInOneFeed: number }>(
         await mock.get('/__control__/feeds'),
         'read the mock feed high-water marks',
@@ -990,7 +991,7 @@ describe('zoetis full-stack (Zoetis mock)', () => {
       ).disarmed
     }
 
-    /* And after a red between arming and disarming, so that no later poll stays failed. */
+    /* And when the provider-cancel test does not run (a -t filter), so that no later poll stays failed. */
     afterAll(async () => {
       await disarmOrdersPollFailure()
     })
@@ -1151,23 +1152,29 @@ describe('zoetis full-stack (Zoetis mock)', () => {
     }, 30_000)
 
     it('the provider cancels the second order on its own: CANCELLED there, and dmi-api not told', async () => {
-      const cancelled = expectOk<{ status: string, linkRels: string[] }>(
-        await mock.post(`/__control__/orders/${providerCancelRequisitionId}/cancel`),
-        'cancel the second order at the provider',
-      )
-      /* The provider state the practice's cancellation above produced, link set included, so the
-       * orders feed reports the two orders in the same words. */
-      expect(cancelled.status).toBe('CANCELLED')
-      expect(cancelled.linkRels).toContain('acknowledged')
-      expect(cancelled.linkRels).not.toContain('cancel')
+      try {
+        const cancelled = expectOk<{ status: string, linkRels: string[] }>(
+          await mock.post(`/__control__/orders/${providerCancelRequisitionId}/cancel`),
+          'cancel the second order at the provider',
+        )
+        /* The provider state the practice's cancellation above produced, link set included, so the
+         * orders feed reports the two orders in the same words. */
+        expect(cancelled.status).toBe('CANCELLED')
+        expect(cancelled.linkRels).toContain('acknowledged')
+        expect(cancelled.linkRels).not.toContain('cancel')
 
-      /* No dmi-api route was called for this order, so dmi-api still holds what the create response
-       * gave it: from here the orders channel is the only way the cancellation can reach it. */
-      const order = await org.api.get(`/orders/${providerCancelOrderId}`)
-      expect(order.body.status).toBe('SUBMITTED')
+        /* No dmi-api route was called for this order, so dmi-api still holds what the create response
+         * gave it: from here the orders channel is the only way the cancellation can reach it. */
+        const order = await org.api.get(`/orders/${providerCancelOrderId}`)
+        expect(order.body.status).toBe('SUBMITTED')
 
-      /* Both cancellations are in: the next orders poll serves them together. */
-      expect(await disarmOrdersPollFailure()).toBe(true)
+        /* Both cancellations are in: the next orders poll serves them together. */
+        expect(await disarmOrdersPollFailure()).toBe(true)
+      } finally {
+        /* After a red above as well, so that the tests below fail on their own causes instead of
+         * each waiting out an orders poll that still fails. On a green run nothing is armed here. */
+        await disarmOrdersPollFailure()
+      }
     }, 30_000)
 
     it('the orders channel carries the provider\'s cancellation: SUBMITTED -> CANCELLED, with exactly one order:updated', async () => {
