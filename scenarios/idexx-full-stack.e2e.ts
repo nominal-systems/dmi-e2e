@@ -388,6 +388,22 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
      * `report:updated` event, for a PIMS that lost the first one, and answers with that event. It
      * refuses a report with no results yet (every order gets an empty one when it is created, and
      * production never emits one), and a `sourceEventId` that is another report's event. */
+    interface ReportWithResults {
+      status?: string
+      testResultsSet?: Array<{
+        code: string
+        observations?: Array<{ code: string, valueQuantity?: { value?: number, units?: string }, valueString?: string }>
+      }>
+    }
+    /* Each observation as `test/code value units`, sorted: what a PIMS reads off the report. */
+    const resultsOf = (report: ReportWithResults | undefined): string[] =>
+      (report?.testResultsSet ?? [])
+        .flatMap((result) => (result.observations ?? []).map((observation) =>
+          [`${result.code}/${observation.code}`, observation.valueQuantity?.value ?? observation.valueString, observation.valueQuantity?.units]
+            .filter((part) => part != null)
+            .join(' ')))
+        .sort()
+
     it('a report with results is republished as a new report:updated event the PIMS can read', async () => {
       const republished = await admin.post(`/admin/reports/${reportId}/republish`, {})
       expect(republished.status).toBe(201)
@@ -395,7 +411,7 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
       expect(answer.type).toBe('report:updated')
 
       /* The organization's own event stream carries it, for this report, at the seq it answered. */
-      const events = expectOk<{ data: Array<{ _id: string, seq: number, type: string, data?: { reportId?: string } }> }>(
+      const events = expectOk<{ data: Array<{ _id: string, seq: number, type: string, data?: { reportId?: string, report?: ReportWithResults } }> }>(
         await org.api.get('/events', { start_seq: answer.seq - 1, limit: 10 }),
         'read the event stream from the republished event on',
       ).data
@@ -405,9 +421,19 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
         type: 'report:updated',
         reportId,
       })
+
+      /* And it carries the report as it now stands: its status and results as the report's own route
+       * reads them, so an event published with no results, or from an older copy of the report,
+       * does not pass. */
+      const stored = expectOk<ReportWithResults>(await org.api.get(`/orders/${orderId}/report`), 'read the report')
+      expect(resultsOf(stored).length).toBeGreaterThan(0)
+      expect({ status: event?.data?.report?.status, results: resultsOf(event?.data?.report) }).toEqual({
+        status: stored.status,
+        results: resultsOf(stored),
+      })
     }, 30_000)
 
-    it('a report with no results is refused with 409, and another report\'s event as the source with 400', async () => {
+    it('a report with no results is refused with 409, and another report\'s event as the source with 400 where its own is accepted', async () => {
       const created = expectOk<{ id: string }>(
         await org.api.post('/orders', refMappedOrderPayload({ testCodes: [{ code: referenceLabCode }] }), { autoSubmitOrder: true }),
         'place an order that will get no result',
@@ -427,6 +453,13 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
         await org.api.get('/events', { start_seq: 0, limit: 1000 }),
         'list events',
       ).data
+
+      /* The report's own event as the source is accepted, so the 400 below is about whose event it is. */
+      const ownEvent = events.find((event) => event.type === 'report:updated' && event.data?.reportId === reportId)
+      expect(ownEvent).toBeDefined()
+      const ownSource = await admin.post(`/admin/reports/${reportId}/republish`, { sourceEventId: ownEvent?._id })
+      expect({ status: ownSource.status, type: ownSource.body?.type }).toEqual({ status: 201, type: 'report:updated' })
+
       const otherReportsEvent = events.find((event) => event.type === 'report:created' && event.data?.reportId === emptyReport.id)
       expect(otherReportsEvent).toBeDefined()
       const wrongSource = await admin.post(`/admin/reports/${reportId}/republish`, { sourceEventId: otherReportsEvent?._id })
@@ -607,9 +640,28 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
   describe('the audit trail of IDEXX calls: a refused write, and the capped count (nominal-systems/dmi-api#332, #408)', () => {
     /* Every IDEXX call the integration does not filter is stored by dmi-api in
      * `external_requests_v3`, and a device lookup is one such call: the integration does not cache
-     * the device list, and an empty poll is filtered, so in an idle loop each lookup is one record
-     * and nothing else is written. Each test reads only the records made since it started. */
+     * the device list, so each lookup is one record. dmi-api writes a record when the engine's copy
+     * of the call reaches it, after the call has been answered, and does not wait for the write; a
+     * record of the device lookups above can land late. So these tests look up through an
+     * integration of their own, made here and never started, so that it polls nothing: the records
+     * they read are theirs alone. Each test reads the records made since it started. */
     const DEVICES_PATH = '/api/v1/ivls/devices'
+    let auditIntegrationId: string
+
+    beforeAll(async () => {
+      const practice = expectOk<{ id: string }>(
+        await org.api.post('/practices', { name: `practice-audit-${randomUUID().slice(0, 8)}` }),
+        'create a practice for the audit tests',
+      )
+      auditIntegrationId = expectOk<{ id: string }>(
+        await org.api.post('/integrations', {
+          practiceId: practice.id,
+          providerConfigurationId: org.providerConfigurationId,
+          integrationOptions: { username: env.idexx.username, password: env.idexx.password, locale: env.idexx.locale },
+        }),
+        'create an integration of their own for the audit tests',
+      ).id
+    }, 30_000)
 
     afterAll(async () => {
       /* A test that fails midway must not leave inserts failing: disarm before closing. */
@@ -624,7 +676,7 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
       return expectOk<{ total: number, totalCapped: boolean, data: Array<{ _id: string, url: string, status: number }> }>(
         await admin.get('/admin/external-requests', {
           providers: 'idexx',
-          integrationId: org.integrationId,
+          integrationId: auditIntegrationId,
           startDate: since.toISOString(),
           page: 1,
           limit: 200,
@@ -634,52 +686,52 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
     }
 
     async function lookUpDevices (): Promise<void> {
-      expectOk(await org.api.get(`/providers/idexx/devices?integrationId=${org.integrationId}`), 'look up the devices')
-    }
-
-    /* The start of a test's window. The tests before these made device lookups too, and a record is
-     * written after its call has been answered, so a second is left for the last of them to land
-     * before the window opens, and before the next refused write is armed. */
-    async function windowStart (): Promise<Date> {
-      await sleep(1_000)
-      return new Date()
+      expectOk(await org.api.get(`/providers/idexx/devices?integrationId=${auditIntegrationId}`), 'look up the devices')
     }
 
     it('a record the database refuses once is stored again without its body, so the call is still recorded (nominal-systems/dmi-api#332)', async () => {
       /* One refused insert into `external_requests_v3` (the Mongo failpoint, scoped to that
        * collection, the throttling code Cosmos answers with). dmi-api logs the failure and stores the
        * record again without its body. Before #332 it read the error's name, which no longer matched
-       * what the driver throws, and dropped the record with no trace. */
-      const since = await windowStart()
-      await failInserts('external_requests_v3', 1)
-      let refused = 0
-      let records: Array<{ _id: string, url: string, status: number }> = []
-      try {
-        await lookUpDevices()
-        records = await pollUntil(
-          async () => (await recordsSince(since)).data.filter((record) => record.url.includes(DEVICES_PATH)),
-          (found) => found.length > 0,
-          10_000,
-          500,
-        )
-      } finally {
-        refused = await clearFailPoints()
+       * what the driver throws, and dropped the record with no trace. The refusal goes to the first
+       * insert after the arming, whichever integration's: a late record of the loop's own can take
+       * it, and this test's record is then stored with its body. So it arms again, up to three
+       * times, until the refusal was its own. */
+      let outcome: { refused: number, recorded: number, status?: unknown, hasBody?: boolean } = { refused: 0, recorded: 0 }
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        /* The records of an attempt before have all been read, so they are older than this. */
+        const since = new Date()
+        await failInserts('external_requests_v3', 1)
+        let refused = 0
+        let records: Array<{ _id: string, url: string, status: number }> = []
+        try {
+          await lookUpDevices()
+          records = await pollUntil(
+            async () => (await recordsSince(since)).data.filter((record) => record.url.includes(DEVICES_PATH)),
+            (found) => found.length > 0,
+            10_000,
+            500,
+          )
+        } finally {
+          refused = await clearFailPoints()
+        }
+        const record = records.length === 1
+          ? expectOk<Record<string, unknown>>(await admin.get(`/admin/external-requests/${records[0]._id}`), 'read the record by its id')
+          : undefined
+        outcome = { refused, recorded: records.length, status: record?.status, hasBody: record != null && 'body' in record }
+        if (!(refused === 1 && outcome.hasBody === true)) break
+        console.log(`[idexx-scenario] attempt ${attempt}: the refused write was another record's; arming again`)
       }
-      expect({ refused, recorded: records.length }).toEqual({ refused: 1, recorded: 1 })
-      const record = expectOk<Record<string, unknown>>(
-        await admin.get(`/admin/external-requests/${records[0]._id}`),
-        'read the record by its id',
-      )
-      expect({ status: record.status, hasBody: 'body' in record }).toEqual({ status: 200, hasBody: false })
-    }, 30_000)
+      expect(outcome).toEqual({ refused: 1, recorded: 1, status: 200, hasBody: false })
+    }, 60_000)
 
     it('up to 1,000 matching records the total is exact; past 1,000 it stops at 1,000 and says it is capped (nominal-systems/dmi-api#408)', async () => {
       /* An exact count reads every matching record, which over a busy day exhausted the database's
        * throughput, so the count stops one past 1,000 and the answer says so. The records are made
        * here: 1,001 device lookups, in batches, since nothing in the harness writes audit records
-       * by itself. The exact 1,000 needs the window to hold this test's records alone, which an idle
-       * loop gives it. */
-      const since = await windowStart()
+       * by itself. The exact 1,000 needs the window to hold this test's records alone: the
+       * integration is the audit tests' own, and the test before this one read each record it made. */
+      const since = new Date()
       for (let i = 0; i < 5; i += 1) await lookUpDevices()
       const few = await pollUntil(
         async () => await recordsSince(since),
