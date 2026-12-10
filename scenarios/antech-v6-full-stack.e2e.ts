@@ -91,7 +91,9 @@ if (!(Number.isInteger(POLL_MS) && POLL_MS > 0)) {
 
 /* Generous multiples of the poll interval rather than tight ones: the first tick only happens once
  * the integration's start event has been handled and the repeatable jobs scheduled, and the orders
- * poll does a login + status + per-order result-status + (sometimes) a TRF fetch per tick. */
+ * poll does a status call, a result-status call per order and (sometimes) a TRF fetch per tick. It
+ * logs in only when it holds no token yet or its token is refused: the token is cached for 12 hours
+ * (dmi-engine-antech-v6-integration#69, pinned below). */
 const COMPLETION_WAIT_MS = 60_000
 const ORDER_ACK_WAIT_MS = 45_000
 /* How long to wait before concluding that something did NOT happen: four polls. Used by the guard
@@ -1305,6 +1307,145 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
     }, ORDER_ACK_WAIT_MS + 30_000)
   })
 
+  describe('the audit trail filtered by accession id (nominal-systems/dmi-api#407)', () => {
+    /* `GET /admin/external-requests?accessionId=` matches the records whose `accessionIds` hold the id
+     * as given, upper-cased or lower-cased: one order's calls can store it in different cases (Antech
+     * keeps the case the PIMS sent on the order), and an operator types it either way. Two orders of
+     * this test's own, one placed with a lower-case id and one with an upper-case id, each asked for in
+     * the other case: the first is found only through the lower-cased form, the second only through
+     * the upper-cased one. Both placements are in the unfiltered trail first, so a filter that did
+     * nothing would list the other order's placement too. */
+    interface Listing { total: number, data: Array<{ _id: string, url: string, accessionIds?: string[] }> }
+
+    async function listed (accessionId?: string): Promise<Listing> {
+      return expectOk<Listing>(
+        await admin.get('/admin/external-requests', {
+          providers: 'antech-v6',
+          integrationId: org.integrationId,
+          ...(accessionId !== undefined && { accessionId }),
+          page: 1,
+          limit: 200,
+        }),
+        `read the audit trail${accessionId !== undefined ? ` for accession id ${accessionId}` : ''}`,
+      )
+    }
+
+    function placementsOf (listing: Listing, requisitionId: string): number {
+      return listing.data.filter((record) => record.url.includes('/LabOrders/v6/Order') && (record.accessionIds ?? []).includes(requisitionId)).length
+    }
+
+    it('each of two orders is listed on its own, asked for in its own case or the other', async () => {
+      const suffix = randomUUID().slice(0, 8)
+      const lower = `hrn-v6-accession-${suffix}`
+      const upper = `HRN-V6-ACCESSION-${suffix.toUpperCase()}-B`
+      for (const requisitionId of [lower, upper]) {
+        const created = expectOk<{ status: string }>(
+          await org.api.post('/orders', payloadFor([KIDNEY_PANEL_CODE], { requisitionId }), { autoSubmitOrder: true }),
+          `place order ${requisitionId}`,
+        )
+        expect(created.status).toBe('SUBMITTED')
+      }
+      const everything = await pollUntil(
+        async () => await listed(),
+        (now) => placementsOf(now, lower) === 1 && placementsOf(now, upper) === 1,
+        ORDER_ACK_WAIT_MS,
+        1_000,
+      )
+      expect({ lower: placementsOf(everything, lower), upper: placementsOf(everything, upper) }).toEqual({ lower: 1, upper: 1 })
+
+      const byCase = async (requisitionId: string, askedAs: string): Promise<Record<string, unknown>> => {
+        const listing = await listed(askedAs)
+        return {
+          itsPlacement: placementsOf(listing, requisitionId),
+          onlyItsOwn: listing.data.every((record) => (record.accessionIds ?? []).includes(requisitionId)),
+          totalIsTheListed: listing.total === listing.data.length,
+        }
+      }
+      const found = { itsPlacement: 1, onlyItsOwn: true, totalIsTheListed: true }
+      expect({
+        lowerAsPlaced: await byCase(lower, lower),
+        lowerAskedInUpperCase: await byCase(lower, lower.toUpperCase()),
+        upperAskedInLowerCase: await byCase(upper, upper.toLowerCase()),
+      }).toEqual({ lowerAsPlaced: found, lowerAskedInUpperCase: found, upperAskedInLowerCase: found })
+      const unknown = await listed(`hrn-v6-no-such-order-${suffix}`)
+      expect({ total: unknown.total, listed: unknown.data.length }).toEqual({ total: 0, listed: 0 })
+    }, ORDER_ACK_WAIT_MS + 30_000)
+  })
+
+  describe('the access token is cached across polls (dmi-engine-antech-v6-integration#69)', () => {
+    /* The integration caches its access token per user and clinic, in each engine process, for 12
+     * hours, and logs in again only when a call is refused with a 401: the re-login is pinned in the
+     * revocation describe below, at placement. Before #69 it logged in before every request, so each
+     * orders poll and each results poll cost a login of their own. The revocation tests below lean on
+     * the cache too, since their polls are refused only while they hold a token from before the
+     * arming, but a red there reads as a revocation that did not take; this one names the logins. The
+     * worker answering the polls
+     * has logged in by now (the tests above waited on both feeds), and nothing else calls Antech
+     * while this test watches, so its login count must stand still while the polls go on. */
+    it('three more ticks of each poll cost no login', async () => {
+      const calls = async (): Promise<{ login: number, getStatusLabOrder: number, getAllResults: number }> =>
+        expectOk<{ login: number, getStatusLabOrder: number, getAllResults: number }>(
+          await mock.get('/__control__/calls'),
+          'read the mock call counters',
+        )
+      const before = await calls()
+      expect(before.login).toBeGreaterThanOrEqual(1)
+      const after = await pollUntil(
+        calls,
+        (now) => now.getStatusLabOrder >= before.getStatusLabOrder + 3 && now.getAllResults >= before.getAllResults + 3,
+        POLL_MS * 6,
+        500,
+      )
+      expect({
+        ordersPolls: after.getStatusLabOrder - before.getStatusLabOrder >= 3,
+        resultsPolls: after.getAllResults - before.getAllResults >= 3,
+        newLogins: after.login - before.login,
+      }).toEqual({ ordersPolls: true, resultsPolls: true, newLogins: 0 })
+    }, POLL_MS * 6 + 10_000)
+  })
+
+  describe('names are fitted to Antech\'s character rule and field lengths (dmi-engine-antech-v6-integration#92)', () => {
+    /* Antech takes letters, digits, spaces, `'` and `-` in a name, and refuses a name longer than its
+     * field (client 20, doctor 30, pet 32) as if the field were missing. A PIMS sends whatever the
+     * practice typed, so the integration fits each name before placement: accents dropped, quotes and
+     * apostrophe look-alikes made `'`, any other character one `-`, then cut to the field's length
+     * with no trailing space left. The client's names are trimmed first. The mock records the names
+     * as they arrived and enforces neither rule, so what it holds is what the integration sent. */
+    it('names with accents, typographic quotes, an emoji, a `&` and too many characters reach Antech fitted', async () => {
+      const payload = payloadFor([KIDNEY_PANEL_CODE], {
+        requisitionId: `hrn-v6-names-${randomUUID().slice(0, 8)}`,
+        patient: patientFor({ name: 'Sir “Barks-a-Lot” the Fourth of Kent' }),
+        client: { firstName: '  José María ', lastName: 'O’Brien & Fitzgerald-Hughes' },
+        veterinarian: { firstName: '🐾 Zoë', lastName: 'Kowalczyk-Wiśniewska Szczepańska' },
+      })
+      const created = expectOk<{ status: string }>(
+        await org.api.post('/orders', payload, { autoSubmitOrder: true }),
+        'place the order whose names need fitting',
+      )
+      expect(created.status).toBe('SUBMITTED')
+
+      const received = await mockOrder(payload.requisitionId as string)
+      expect({
+        petName: received.petName,
+        clientFirstName: received.clientFirstName,
+        clientLastName: received.clientLastName,
+        doctorFirstName: received.doctorFirstName,
+        doctorLastName: received.doctorLastName,
+      }).toEqual({
+        /* The quotes become `'`; cut at 32, which lands after a space, and the space goes too. */
+        petName: "Sir 'Barks-a-Lot' the Fourth of",
+        /* Trimmed, and the accents dropped. */
+        clientFirstName: 'Jose Maria',
+        /* `’` becomes `'` and `&` a `-`; cut at 20. */
+        clientLastName: "O'Brien - Fitzgerald",
+        /* The emoji, one character, becomes one `-`. */
+        doctorFirstName: '- Zoe',
+        /* The accents dropped; cut at 30. */
+        doctorLastName: 'Kowalczyk-Wisniewska Szczepans',
+      })
+    }, 30_000)
+  })
+
   describe('a bird goes out as its mapped breed\'s species, else as the Avian mapping and its default breed', () => {
     /* dmi has one species for birds, `Avian`; Antech has twelve, each with its own breeds, and
      * refuses a breed sent under another species. So the breed is what names a bird's species:
@@ -1617,6 +1758,49 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       expect(received.trfFetches).toBeGreaterThanOrEqual(1)
     }, ORDER_ACK_WAIT_MS * 2 + 30_000)
 
+    it('the TRF fetch is in the audit trail with its PDF replaced by a stub (dmi-engine-antech-v6-integration#68)', async () => {
+      /* The integration's interceptor records every call it does not filter, the TRF fetch included,
+       * and dmi-api stores the record whole. A PDF stored inline fills the provider's partition, so
+       * the interceptor replaces a binary or `application/pdf` body with
+       * `{contentType, byteLength, bodyOmitted: true}` and keeps the rest of the record. The list
+       * route leaves every body out; the by-id route returns it, so the stub is read there. Its
+       * `byteLength` is checked against the form dmi-api stored for the order, which is the same
+       * document. */
+      const listed = await pollUntil(
+        async () =>
+          expectOk<{ data: Array<{ _id: string, url: string, status: number }> }>(
+            await admin.get('/admin/external-requests', {
+              providers: 'antech-v6',
+              integrationId: org.integrationId,
+              page: 1,
+              limit: 200,
+            }),
+            'read the antech-v6 audit trail',
+          ).data.filter((record) => record.url.includes(`/HTPDF/trf/pims/${draftRequisitionId}`)),
+        (records) => records.length > 0,
+        ORDER_ACK_WAIT_MS,
+        1_000,
+      )
+      /* Newest first. Each fetch serves a freshly generated form, and dmi-api keeps the first one it
+       * stored, so the oldest answered fetch is the stored form's. */
+      const answered = listed.filter((record) => record.status === 200).reverse()
+      expect(answered.length).toBeGreaterThanOrEqual(1)
+      const bodies: unknown[] = []
+      for (const fetched of answered) {
+        bodies.push(expectOk<{ body: unknown }>(
+          await admin.get(`/admin/external-requests/${fetched._id}`),
+          'read a TRF fetch\'s audit record by its id',
+        ).body)
+      }
+      const manifest = expectOk<{ data: string }>(
+        await org.api.get(`/orders/${draftOrderId}/manifest`),
+        'read the order form dmi-api stored',
+      )
+      const stub = { contentType: 'application/pdf', byteLength: expect.any(Number), bodyOmitted: true }
+      expect(bodies).toEqual(answered.map(() => stub))
+      expect((bodies[0] as { byteLength: number }).byteLength).toBe(Buffer.from(manifest.data, 'base64').byteLength)
+    }, ORDER_ACK_WAIT_MS + 30_000)
+
     it('seeding a result completes the promoted order too', async () => {
       expectOk(
         await mock.post(`/__control__/orders/${encodeURIComponent(draftRequisitionId)}/results`, {
@@ -1656,6 +1840,100 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       expect(sdma?.referenceRange?.[0]?.low ?? null).toBeNull()
       expect(sdma?.interpretation).toMatchObject({ code: 'H' })
     }, COMPLETION_WAIT_MS + 30_000)
+  })
+
+  describe('a test guide Antech cannot serve leaves IhdMnemonic to decide auto-submit (dmi-engine-antech-v6-integration#77)', () => {
+    /* Auto-submit goes to the order endpoint only when every ordered code is point-of-care, and the
+     * integration asks Antech's test guide which codes are (POC_FLAG=Y). When the guide cannot be
+     * read, the provider configuration's `IhdMnemonic` list decides instead: every code in it, an
+     * order; otherwise a pre-order. Before #77 a guide that failed always meant a pre-order.
+     *
+     * The guide's answer is cached for an hour per engine process, keyed by base URL, clinic and the
+     * integration's `labId`, and the loop's integration has read it by now. So this test places
+     * through an integration of its own whose `labId` is 0. dmi-api requires the option, and the
+     * integration reads anything but a positive integer as no lab: it sends no `LabID` (the mock
+     * refuses another lab's) and caches the guide's answer under no lab, a key nothing has read. The
+     * integration is on a provider configuration of its own that carries `IhdMnemonic`: dmi-api
+     * stores a configuration key it does not declare as it is given. It is never started, so it
+     * schedules no polls. Its placed order is on the clinic's feed, which the loop's own integration
+     * polls; nothing in this file reads orders by that pet's name or counts the organization's
+     * orders, and the guide answers again once the scenario is disarmed. */
+    afterEach(expectNothingLeftArmed)
+
+    it('with the test guide failing, an order whose codes are all in IhdMnemonic is placed, and one with a code outside it is pre-ordered', async () => {
+      const configuration = expectOk<{ id: string }>(
+        await org.api.post('/providers/antech-v6/configurations', {
+          configuration: {
+            baseUrl: env.antechV6.baseUrl,
+            uiBaseUrl: env.antechV6.uiBaseUrl,
+            PimsIdentifier: env.antechV6.pimsIdentifier,
+            IhdMnemonic: [KIDNEY_PANEL_CODE],
+          },
+        }),
+        'create a provider configuration that carries IhdMnemonic',
+      )
+      const practice = expectOk<{ id: string }>(
+        await org.api.post('/practices', { name: `practice-ihd-mnemonic-${randomUUID().slice(0, 8)}` }),
+        'create a practice for the IhdMnemonic integration',
+      )
+      const integration = expectOk<{ id: string }>(
+        await org.api.post('/integrations', {
+          practiceId: practice.id,
+          providerConfigurationId: configuration.id,
+          integrationOptions: {
+            username: env.antechV6.username,
+            password: env.antechV6.password,
+            clinicId: env.antechV6.clinicId,
+            labId: '0',
+            autoSubmitEnabled: true,
+          },
+        }),
+        'create an integration whose labId names no lab',
+      )
+      const place = (testCodes: string[]): Record<string, unknown> => ({
+        ...orderPayload(integration.id, {
+          patient: patientFor({ name: 'Ihdtest' }),
+          testCodes: testCodes.map((code) => ({ code })),
+        }),
+        requisitionId: `hrn-v6-ihd-${randomUUID().slice(0, 8)}`,
+      })
+      const inMnemonic = place([KIDNEY_PANEL_CODE])
+      const outsideIt = place([KIDNEY_PANEL_CODE, referenceLabCode])
+
+      const since = await lastLoggedSeq()
+      /* Standing, so the guide's one retry (a 5xx is retried once) is refused too, and both
+       * placements meet it; disarmed by its id in the `finally`. */
+      const armed = expectOk<{ scenario: { id: number } }>(
+        await mock.post('/__control__/scenarios', {
+          key: 'testGuide',
+          status: 500,
+          body: { StatusCode: 500, ErrorMessage: 'Internal Server Error' },
+        }),
+        'arm a standing 500 on the test guide',
+      ).scenario
+      let placed: ApiResponse | undefined
+      let preOrdered: ApiResponse | undefined
+      let guideCalls: LoggedCall[] = []
+      try {
+        placed = await org.api.post('/orders', inMnemonic, { autoSubmitOrder: true })
+        preOrdered = await org.api.post('/orders', outsideIt, { autoSubmitOrder: true })
+        guideCalls = await loggedCalls('testGuide', since)
+      } finally {
+        await mock.delete(`/__control__/scenarios/testGuide?id=${armed.id}`).catch(() => undefined)
+      }
+
+      /* The guide was asked, and refused every time: the codes did not come from a cache. */
+      expect({
+        asked: guideCalls.length > 0,
+        statuses: [...new Set(guideCalls.map((call) => call.status))],
+      }).toEqual({ asked: true, statuses: [500] })
+      expect({ status: placed?.status, dmiStatus: placed?.body?.status }).toEqual({ status: 201, dmiStatus: 'SUBMITTED' })
+      expect({ status: preOrdered?.status, dmiStatus: preOrdered?.body?.status }).toEqual({ status: 201, dmiStatus: 'WAITING_FOR_INPUT' })
+      expect({
+        inMnemonic: (await mockOrder(inMnemonic.requisitionId as string)).kind,
+        outsideIt: (await mockOrder(outsideIt.requisitionId as string)).kind,
+      }).toEqual({ inMnemonic: 'order', outsideIt: 'preorder' })
+    }, 30_000)
   })
 
   describe('a partial result is amended in place', () => {
@@ -1773,6 +2051,36 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
        * acknowledged order back on the orders feed. */
       await waitForOrderStatus(org.api, partialOrderId, 'COMPLETED')
     }, COMPLETION_WAIT_MS + 30_000)
+  })
+
+  describe('a non-numeric result keeps its unit (dmi-engine-antech-v6-integration#72, nominal-systems/dmi-api#350)', () => {
+    /* A comparator result (`< 5`) is not a number, so it reaches dmi-api as a `valueString` with no
+     * `valueQuantity` to carry its unit. The integration copies Antech's `Unit` onto the item
+     * itself, and dmi-api stores it on the observation, so the report reads `< 5 mg/dl` and not a
+     * bare `< 5`. */
+    it('a result of `< 5` with a unit reaches the report as that valueString, with its units', async () => {
+      const { orderId, requisitionId } = await placeAcknowledgedOrder('non-numeric unit')
+      expectOk(
+        await mock.post(`/__control__/orders/${encodeURIComponent(requisitionId)}/results`, {
+          unitCodeResults: [{
+            orderCode: KIDNEY_PANEL_CODE,
+            testCodeResults: [{ test: 'BUN', testCodeExtID: 'BUN', result: '< 5', unit: 'mg/dl', range: '9.0-29.0' }],
+          }],
+          pendingTestCount: 0,
+          totalTestCount: 1,
+        }),
+        'seed a comparator result with a unit',
+      )
+      const report = await pollUntil(
+        async () => await org.api.get(`/orders/${orderId}/report`),
+        (response) => response.body?.status === 'FINAL',
+        COMPLETION_WAIT_MS,
+        1_000,
+      )
+      expect(report.body?.status).toBe('FINAL')
+      const bun = (await observationsFor(orderId)).find((observation) => observation.code === 'BUN') as Observation & { units?: string | null }
+      expect({ valueString: bun?.valueString, units: bun?.units }).toEqual({ valueString: '< 5', units: 'mg/dl' })
+    }, ORDER_ACK_WAIT_MS + COMPLETION_WAIT_MS + 30_000)
   })
 
   describe('refusals surface end to end', () => {
