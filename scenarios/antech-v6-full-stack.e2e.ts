@@ -1550,9 +1550,10 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       const plain = (line: string): string => line.replace(/\u001b\[[0-9;]*m/g, '')
       const masked = (line: string): string => plain(line).split(token).join('<the draft\'s token>')
 
-      /* The pre-order is logged once, by its ClinicAccessionID. */
+      /* The pre-order is logged once, by its ClinicAccessionID. The line is pinned to its end, because
+       * the old one names the ClinicAccessionID too, inside its link. */
       expect({ preOrderLines: lines.filter(placed).length }).toEqual({ preOrderLines: 1 })
-      expect(lines.find(placed)).toContain(`ClinicAccessionID=${draftRequisitionId}`)
+      expect(masked(lines.find(placed) ?? '')).toMatch(new RegExp(`Antech V6 pre-order placed\\. ClinicAccessionID=${draftRequisitionId}$`))
 
       /* The two kinds of line the shared HTTP layer from dmi-engine-common prints the token in, under
        * HTTP_DEBUG, which this harness sets on the engine: a request's `accessToken` header, on a line
