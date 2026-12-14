@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'crypto'
-import { ApiClient, ApiResponse, expectOk } from '../src/api-client'
+import { ApiClient, ApiResponse, expectOk, Query } from '../src/api-client'
 import { appPortInUse, DmiApiScriptRun, runDmiApiScript, runningDmiApi } from '../src/dmi-api'
 import { appEnv, env } from '../src/env'
 import { clearFailPoints, closeMongo, failInserts } from '../src/mongo'
@@ -18,7 +18,7 @@ import {
   serviceFaults,
   sleep,
 } from '../src/services'
-import { closePool, countOrdersForOrganization } from '../src/sql'
+import { closePool, countOrdersForOrganization, query } from '../src/sql'
 import { tripwire } from '../src/tripwire'
 
 /* Full-system gate for IDEXX (HARNESS_FULL_STACK=1, HARNESS_STACK=idexx — the default):
@@ -1729,7 +1729,7 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
    * removes them. Each step is read from the provider's side: the integration is given an IDEXX
    * username of its own, and the mock counts the polls that carry it (GET /__control__/polls).
    *
-   * AT THE END OF THE FILE ON PURPOSE, with the log block after it. The mock serves one results feed
+   * AT THE END OF THE FILE ON PURPOSE, with the two log blocks after it. The mock serves one results feed
    * to every account, so while this integration runs it would fetch and confirm a result another
    * test seeded, and the overlap test above counts every results poll that reaches the mock. Nothing
    * here seeds a result, and the integration is stopped before the file ends. */
@@ -1895,15 +1895,17 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
   })
 
   /* dmi-api#306: every start, stop, restart and delete of an integration is logged with who asked for it, and the
-   * Admin API reads the log back newest first (GET /admin/integrations/:id/log). The integration is started with the
-   * organization's key, then stopped and started again from the Admin API: newest first, the log must name the admin
-   * (`Admin`, the jwt strategy's subject) twice and then the organization. The sequence does not read the same both
-   * ways, so a log served oldest first fails on its entries, not only on their times. A start that finds the
-   * integration running asks nothing of the engine and must add nothing, from either API. A restart is one entry,
-   * and a delete with the organization's provider configuration is recorded too. (The integration's own delete,
-   * DELETE /integrations/:id, is covered by dmi-api's unit tests.)
+   * Admin API reads the log back newest first (GET /admin/integrations/:id/log). Since nominal-systems/dmi-api#436 its
+   * create is logged too, by the organization that created it, so a new integration's log holds one entry and every
+   * count below includes it. The integration is started with the organization's key, then stopped and started again
+   * from the Admin API: newest first, the log must name the admin (`Admin`, the jwt strategy's subject) twice, then
+   * the organization's start, then its create. The sequence does not read the same both ways, so a log served oldest
+   * first fails on its entries, not only on their times. A start that finds the integration running asks nothing of
+   * the engine and must add nothing, from either API. A restart is one entry, and a delete with the organization's
+   * provider configuration is recorded too. (The integration's own delete, DELETE /integrations/:id, is covered by
+   * dmi-api's unit tests. Its updates, which nominal-systems/dmi-api#436 also logs, are the next describe's.)
    *
-   * Last in the file, for the reason the block above is: its integration polls the mock while it runs. */
+   * Late in the file, for the reason the block above is: its integration polls the mock while it runs. */
   describe('an integration\'s log names who started and stopped it, newest first (dmi-api#306)', () => {
     let owner: SeededOrg
     let organizationName: string
@@ -1946,11 +1948,15 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
       }
     })
 
-    it('a new integration has an empty log', async () => {
-      expect(await readLog()).toMatchObject({ total: 0, data: [] })
+    it("a new integration's log holds one entry: its create, by the organization", async () => {
+      const log = await readLog()
+      expect({ total: log.total, entries: log.data.map(summary) }).toEqual({
+        total: 1,
+        entries: [{ action: 'create', actorType: 'organization', actor: organizationName, error: null }],
+      })
     })
 
-    it('start (organization key), stop and start (Admin API): three entries, newest first, each with its actor', async () => {
+    it('start (organization key), stop and start (Admin API): three entries after the create, newest first, each with its actor', async () => {
       const steps: Array<[string, ApiClient, string, { ok: string }]> = [
         ['organization start', owner.api, `/integrations/${owner.integrationId}/start`, { ok: 'Integration started' }],
         ['admin stop', admin, `/admin/integrations/${owner.integrationId}/stop`, { ok: 'Integration stopped' }],
@@ -1967,11 +1973,12 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
         total: log.total,
         entries: log.data.map(summary),
       }).toEqual({
-        total: 3,
+        total: 4,
         entries: [
           { action: 'start', actorType: 'admin', actor: 'Admin', error: null },
           { action: 'stop', actorType: 'admin', actor: 'Admin', error: null },
           { action: 'start', actorType: 'organization', actor: organizationName, error: null },
+          { action: 'create', actorType: 'organization', actor: organizationName, error: null },
         ],
       })
       const times = log.data.map((entry) => Date.parse(entry.createdAt))
@@ -1991,7 +1998,7 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
           body: { ok: 'Integration is already running' },
         })
       }
-      expect((await readLog()).total).toBe(3)
+      expect((await readLog()).total).toBe(4)
     })
 
     /* A restart stops the integration and starts it again, but it is one action by one person: one entry. */
@@ -2004,7 +2011,7 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
 
       const log = await readLog()
       expect({ total: log.total, newest: summary(log.data[0]) }).toEqual({
-        total: 4,
+        total: 5,
         newest: { action: 'restart', actorType: 'admin', actor: 'Admin', error: null },
       })
     }, 60_000)
@@ -2023,7 +2030,7 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
         total: log.total,
         newest: log.data.slice(0, 2).map(summary),
       }).toEqual({
-        total: 6,
+        total: 7,
         newest: [
           { action: 'delete', actorType: 'organization', actor: organizationName, error: null },
           { action: 'stop', actorType: 'organization', actor: organizationName, error: null },
@@ -2037,12 +2044,389 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
       const all = await readLog()
       const second = await readLog({ page: 2, limit: 2 })
       expect({ total: second.total, page: second.page, limit: second.limit, ids: second.data.map((entry) => entry.id) })
-        .toEqual({ total: 6, page: 2, limit: 2, ids: all.data.slice(2, 4).map((entry) => entry.id) })
+        .toEqual({ total: 7, page: 2, limit: 2, ids: all.data.slice(2, 4).map((entry) => entry.id) })
 
       const missing = await admin.get(`/admin/integrations/${randomUUID()}/log`)
       expect({ status: missing.status, message: missing.body?.message }).toEqual({
         status: 404,
         message: 'The integration was not found',
+      })
+    })
+  })
+
+  /* nominal-systems/dmi-api#436 (nominal-systems/dmi-api#435): an integration's create and its updates join its log,
+   * and the Admin API reads every integration's log at once, newest first, each entry with the integration's
+   * practice, organization and provider (GET /admin/activity-log), deleted integrations included; and its practice
+   * list can include practices with no running integration (GET /admin/practices?includeInactive=true).
+   *
+   * Two organizations of its own. A has an idexx integration: created, updated with the organization's key and from
+   * the Admin API while it is NEW, started with the key, updated both ways again while it RUNS, and stopped from the
+   * Admin API. B has an integration of dmi-api's `demo` provider, which no engine here serves: the Admin API's start
+   * gets no answer within ENGINE_RESPONSE_TIMEOUT, which the log records as an error, and B's provider configuration
+   * and practice are then deleted. So the two differ in provider, actions, actor types, result and whether they are
+   * deleted, and each filter has the other organization's entries to drop. The log is global and every test in the
+   * run adds to it, so the filters are read within these two organizations (organizations=A,B), but for the ones
+   * that select an integration, a practice or an actor by themselves.
+   *
+   * The organizations' names are the actors their entries record. A's carries the two LIKE wildcards and the escape
+   * character of the actor filter (`LIKE … ESCAPE '!'`); B's is what A's would match if they were not escaped: `_`
+   * one character, `%` any run of them, `!d` an escaped `d`.
+   *
+   * After the dmi-api#306 block, for the reason it is late in the file: A's integration polls the mock while it runs
+   * (an IDEXX username of its own, and nothing here seeds a result). */
+  describe('an integration\'s updates are logged, and the activity log reads every integration\'s log with its context (nominal-systems/dmi-api#436)', () => {
+    /* This run's, in both names and A's IDEXX username, so a warm rerun (HARNESS_KEEP_UP) matches nothing of a
+     * previous run's. */
+    const run = randomUUID().slice(0, 8)
+    const actorFragment = `${run}-a_b%c!d`
+    const nameA = `activity-${actorFragment}`
+    const nameB = `activity-${run}-aXbYYcd`
+    const integrationOptionsA = { username: `activity-${run}`, password: env.idexx.password, locale: env.idexx.locale }
+    let a: SeededOrg
+    let b: SeededOrg
+    let practiceNameA: string
+    let practiceNameB: string
+
+    interface Named { id: string, name: string }
+    interface Context { organization: Named | null, practice: Named | null, providerId: string | null, deleted: boolean }
+    interface ActivityEntry {
+      id: number
+      createdAt: string
+      resourceType: string
+      resourceId: string
+      action: string
+      actorType: string
+      actor: string
+      error: string | null
+      context: Context
+    }
+    interface ActivityPage { total: number, page: number, limit: number, data: ActivityEntry[] }
+    interface Step { action: string, actorType: string, actor: string, error: string | null }
+
+    const readActivity = async (query: Query): Promise<ActivityPage> =>
+      expectOk<ActivityPage>(await admin.get('/admin/activity-log', query), `read the activity log with ${JSON.stringify(query)}`)
+    /* Within the two organizations, and on one page. */
+    const ofBoth = (query: Query = {}): Query => ({ organizations: `${a.organizationId},${b.organizationId}`, limit: 50, ...query })
+    const step = ({ action, actorType, actor, error }: ActivityEntry): Step => ({ action, actorType, actor, error })
+    const contextOf = (org: 'a' | 'b'): Context => org === 'a'
+      ? { organization: { id: a.organizationId, name: nameA }, practice: { id: a.practiceId, name: practiceNameA }, providerId: 'idexx', deleted: false }
+      : { organization: { id: b.organizationId, name: nameB }, practice: { id: b.practiceId, name: practiceNameB }, providerId: 'demo', deleted: true }
+    /* What each organization did, oldest first, as its entries must read. B's start's error is what dmi-api writes for
+     * an engine that does not answer: the start's message, and the reason its MQTT client gave. */
+    const stepsOf = (org: 'a' | 'b'): Step[] => {
+      const byA = { actorType: 'organization', actor: nameA, error: null }
+      const byB = { actorType: 'organization', actor: nameB, error: null }
+      const byAdmin = { actorType: 'admin', actor: 'Admin', error: null }
+      return org === 'a'
+        ? [
+            { action: 'create', ...byA },
+            { action: 'update', ...byA },
+            { action: 'update', ...byAdmin },
+            { action: 'start', ...byA },
+            { action: 'update', ...byA },
+            { action: 'update', ...byAdmin },
+            { action: 'stop', ...byAdmin },
+          ]
+        : [
+            { action: 'create', ...byB },
+            { action: 'start', ...byAdmin, error: `Error starting integration ${b.integrationId}: The engine did not respond in time` },
+            { action: 'delete', ...byB },
+          ]
+    }
+    /* Both organizations' entries, newest first: A's create, B's create (both in beforeAll), A's six steps, B's two. */
+    const bothNewestFirst = (): Array<Step & { org: 'a' | 'b' }> => {
+      const [createA, ...restA] = stepsOf('a').map((entry) => ({ ...entry, org: 'a' as const }))
+      const [createB, ...restB] = stepsOf('b').map((entry) => ({ ...entry, org: 'b' as const }))
+      return [createA, createB, ...restA, ...restB].reverse()
+    }
+
+    beforeAll(async () => {
+      const root = ApiClient.create()
+      a = await seedOrganization(root, 'idexx-activity-a', {
+        organizationName: nameA,
+        providerId: 'idexx',
+        configuration: {
+          orderingBaseUrl: env.idexx.orderingBaseUrl,
+          resultBaseUrl: env.idexx.resultBaseUrl,
+          'X-Pims-Id': env.idexx.pimsId,
+          'X-Pims-Version': env.idexx.pimsVersion,
+        },
+        integrationOptions: integrationOptionsA,
+      })
+      /* dmi-api's `demo` provider, as the fast suite seeds it: no engine here subscribes to its topics. */
+      b = await seedOrganization(root, 'idexx-activity-b', { organizationName: nameB })
+      practiceNameA = expectOk<{ name: string }>(await a.api.get(`/practices/${a.practiceId}`), 'read practice A').name
+      practiceNameB = expectOk<{ name: string }>(await b.api.get(`/practices/${b.practiceId}`), 'read practice B').name
+    }, 60_000)
+
+    afterAll(async () => {
+      /* With the Admin API, as the blocks above do: A is stopped by a test, which may have failed before. */
+      if (admin != null && a?.integrationId != null) {
+        await admin.post(`/admin/integrations/${a.integrationId}/stop`).catch(() => undefined)
+      }
+    })
+
+    it('creating an integration logs its create, by the organization that created it', async () => {
+      for (const [org, seeded] of [['a', a], ['b', b]] as Array<['a' | 'b', SeededOrg]>) {
+        const log = await readActivity({ integrationId: seeded.integrationId })
+        expect({ org, total: log.total, entries: log.data.map(step) }).toEqual({ org, total: 1, entries: stepsOf(org).slice(0, 1) })
+      }
+    })
+
+    /* dmi-api tells the engine of an update only while the integration runs (IntegrationsService.updateJobs); either
+     * way the update is one entry, by whoever sent it: the organization by its name, the admin by the jwt strategy's
+     * subject. An update the engine did not fail carries no error. */
+    it("the organization's PATCH /integrations/:id and the admin's PATCH /admin/integrations/:id are each logged as an update, by who sent it, while the integration is NEW and while it runs", async () => {
+      const body = { integrationOptions: integrationOptionsA }
+      const statusOf = async (): Promise<string> =>
+        expectOk<{ status: string }>(await a.api.get(`/integrations/${a.integrationId}`), 'read integration A').status
+      const steps: Array<[string, () => Promise<ApiResponse>, number]> = [
+        ['organization update, NEW', async () => await a.api.patch(`/integrations/${a.integrationId}`, body), 200],
+        ['admin update, NEW', async () => await admin.patch(`/admin/integrations/${a.integrationId}`, body), 200],
+        ['organization start', async () => await a.api.post(`/integrations/${a.integrationId}/start`), 201],
+        ['organization update, RUNNING', async () => await a.api.patch(`/integrations/${a.integrationId}`, body), 200],
+        ['admin update, RUNNING', async () => await admin.patch(`/admin/integrations/${a.integrationId}`, body), 200],
+        ['admin stop', async () => await admin.post(`/admin/integrations/${a.integrationId}/stop`), 201],
+      ]
+      const seen: Array<{ step: string, status: number, integration: string }> = []
+      for (const [name, send, status] of steps) {
+        const response = await send()
+        seen.push({ step: name, status: response.status, integration: await statusOf() })
+        expect({ step: name, status: response.status }).toEqual({ step: name, status })
+      }
+      /* The updates went to an integration in the status their names say. */
+      expect(seen.map(({ step: name, integration }) => ({ step: name, integration }))).toEqual([
+        { step: 'organization update, NEW', integration: 'NEW' },
+        { step: 'admin update, NEW', integration: 'NEW' },
+        { step: 'organization start', integration: 'RUNNING' },
+        { step: 'organization update, RUNNING', integration: 'RUNNING' },
+        { step: 'admin update, RUNNING', integration: 'RUNNING' },
+        { step: 'admin stop', integration: 'STOPPED' },
+      ])
+
+      const log = expectOk<{ total: number, data: ActivityEntry[] }>(
+        await admin.get(`/admin/integrations/${a.integrationId}/log`, { limit: 50 }),
+        'read the log of integration A',
+      )
+      console.log(`[idexx-scenario] integration A's log -> ${JSON.stringify(log)}`)
+      expect({ total: log.total, entries: log.data.map(step) }).toEqual({ total: 7, entries: [...stepsOf('a')].reverse() })
+    }, 60_000)
+
+    /* The engine timeout is the loop's (ENGINE_RESPONSE_TIMEOUT, 10 s): the start fails then, and its entry carries the
+     * error dmi-api answers with. Deleting a provider configuration soft-deletes its integrations and logs their
+     * delete (dmi-api#306). The practice is soft-deleted as well, so that all three rows the activity log joins for
+     * B's entries are deleted ones. That is done in MySQL, as the practice delete does it (`deletedAt`), because the
+     * organization's route for it, DELETE /practices/:id, answers 404 "The practice doesn't exist" to the
+     * organization that owns the practice. */
+    it("an admin start no engine answers is logged with its error; deleting B's provider configuration logs the delete", async () => {
+      const started = await admin.post(`/admin/integrations/${b.integrationId}/start`)
+      expect({ status: started.status, body: started.body }).toEqual({
+        status: 400,
+        body: { error: `Error starting integration ${b.integrationId}` },
+      })
+      const deletedConfiguration = await b.api.delete(`/providers/demo/configurations/${b.providerConfigurationId}`)
+      const deletedPractice = await query<any>('UPDATE `practice` SET `deletedAt` = CURRENT_TIMESTAMP(6) WHERE `id` = ? AND `deletedAt` IS NULL', [b.practiceId])
+      expect({
+        configuration: deletedConfiguration.status,
+        practicesDeleted: (deletedPractice as unknown as { affectedRows: number }).affectedRows,
+      }).toEqual({ configuration: 204, practicesDeleted: 1 })
+
+      const log = expectOk<{ total: number, data: ActivityEntry[] }>(
+        await admin.get(`/admin/integrations/${b.integrationId}/log`, { limit: 50 }),
+        'read the log of integration B',
+      )
+      console.log(`[idexx-scenario] integration B's log -> ${JSON.stringify(log)}`)
+      expect({ total: log.total, entries: log.data.map(step) }).toEqual({ total: 3, entries: [...stepsOf('b')].reverse() })
+    }, 60_000)
+
+    it("the activity log lists both organizations' entries newest first, each whole: the integration, its practice, organization and provider", async () => {
+      const page = await readActivity(ofBoth())
+      console.log(`[idexx-scenario] activity log of A and B -> ${JSON.stringify(page)}`)
+      const expected = bothNewestFirst().map(({ org, ...entry }) => ({
+        id: expect.any(Number),
+        createdAt: expect.any(String),
+        resourceType: 'integration',
+        resourceId: org === 'a' ? a.integrationId : b.integrationId,
+        ...entry,
+        context: contextOf(org),
+      }))
+      expect({ total: page.total, page: page.page, limit: page.limit, data: page.data }).toEqual({ total: 10, page: 1, limit: 50, data: expected })
+      /* Newest first by its time, and every time within the last few minutes. */
+      const times = page.data.map((entry) => Date.parse(entry.createdAt))
+      expect({
+        everyTimeRecent: times.every((time) => Number.isFinite(time) && Date.now() - time < 10 * 60_000),
+        newestFirst: times.every((time, index) => index === 0 || time <= times[index - 1]),
+      }).toEqual({ everyTimeRecent: true, newestFirst: true })
+    })
+
+    /* The point of nominal-systems/dmi-api#435's first gap: a deleted integration leaves the Integrations table, and its
+     * log stays readable here with the practice, organization and provider it had, though all three rows are deleted
+     * ones (the joins are made with withDeleted()). */
+    it("a deleted integration's entries keep their practice, organization and provider, and say deleted: true", async () => {
+      for (const [org, seeded] of [['b', b], ['a', a]] as Array<['a' | 'b', SeededOrg]>) {
+        const page = await readActivity({ integrationId: seeded.integrationId })
+        expect({ org, contexts: page.data.map((entry) => entry.context) }).toEqual({
+          org,
+          contexts: stepsOf(org).map(() => contextOf(org)),
+        })
+      }
+    })
+
+    it("each filter keeps exactly the entries it matches, and drops the other organization's", async () => {
+      const all = bothNewestFirst()
+      const where = (keep: (entry: Step & { org: 'a' | 'b' }) => boolean): Array<Step & { org: 'a' | 'b' }> => all.filter(keep)
+      const cases: Array<[string, Query, Array<Step & { org: 'a' | 'b' }>]> = [
+        ['organizations=A', { organizations: a.organizationId, limit: 50 }, where(({ org }) => org === 'a')],
+        ['organizations=B', { organizations: b.organizationId, limit: 50 }, where(({ org }) => org === 'b')],
+        ['practices=A', { practices: a.practiceId, limit: 50 }, where(({ org }) => org === 'a')],
+        ['practices=B (deleted)', { practices: b.practiceId, limit: 50 }, where(({ org }) => org === 'b')],
+        ['integrationId=A', { integrationId: a.integrationId, limit: 50 }, where(({ org }) => org === 'a')],
+        ['providers=idexx', ofBoth({ providers: 'idexx' }), where(({ org }) => org === 'a')],
+        ['providers=demo', ofBoth({ providers: 'demo' }), where(({ org }) => org === 'b')],
+        ['actions=update', ofBoth({ actions: 'update' }), where(({ action }) => action === 'update')],
+        ['actions=start,delete', ofBoth({ actions: 'start,delete' }), where(({ action }) => action === 'start' || action === 'delete')],
+        ['actorTypes=admin', ofBoth({ actorTypes: 'admin' }), where(({ actorType }) => actorType === 'admin')],
+        ['actorTypes=organization', ofBoth({ actorTypes: 'organization' }), where(({ actorType }) => actorType === 'organization')],
+        ['result=error', ofBoth({ result: 'error' }), where(({ error }) => error !== null)],
+        ['result=ok', ofBoth({ result: 'ok' }), where(({ error }) => error === null)],
+        ['organizations=A, actions=update, actorTypes=admin', { organizations: a.organizationId, actions: 'update', actorTypes: 'admin', limit: 50 },
+          where(({ org, action, actorType }) => org === 'a' && action === 'update' && actorType === 'admin')],
+      ]
+      for (const [filter, query, expected] of cases) {
+        const page = await readActivity(query)
+        expect({ filter, total: page.total, entries: page.data.map((entry) => ({ org: entry.resourceId === a.integrationId ? 'a' : entry.resourceId === b.integrationId ? 'b' : entry.resourceId, ...step(entry) })) })
+          .toEqual({ filter, total: expected.length, entries: expected })
+      }
+    })
+
+    /* The filter is a substring match (LIKE '%…%'), with the term's own `%`, `_` and `!` escaped by `!`. A's name holds
+     * all three; B's matches A's fragment only as an unescaped pattern, which MySQL is asked first, so that the test
+     * shows what it claims to: a filter that did not escape them would list B's entries, and not A's. */
+    it('the actor filter matches LIKE wildcards and its escape character as themselves', async () => {
+      const [unescaped] = await query<{ a: number, b: number }>(
+        "SELECT ? LIKE ? ESCAPE '!' AS a, ? LIKE ? ESCAPE '!' AS b",
+        [nameA, `%${actorFragment}%`, nameB, `%${actorFragment}%`],
+      )
+      expect({ aMatchesUnescaped: Number(unescaped.a), bMatchesUnescaped: Number(unescaped.b) }).toEqual({ aMatchesUnescaped: 0, bMatchesUnescaped: 1 })
+
+      const page = await readActivity({ actor: actorFragment, limit: 50 })
+      expect({ total: page.total, entries: page.data.map((entry) => ({ integration: entry.resourceId, ...step(entry) })) }).toEqual({
+        total: 4,
+        entries: [...stepsOf('a')].reverse().filter(({ actor }) => actor === nameA).map((entry) => ({ integration: a.integrationId, ...entry })),
+      })
+    })
+
+    it('page 2 is the matching slice of the whole list, a page past the end is empty, and a limit of 100 is taken', async () => {
+      const all = await readActivity(ofBoth())
+      const second = await readActivity(ofBoth({ limit: 3, page: 2 }))
+      const pastTheEnd = await readActivity(ofBoth({ limit: 3, page: 5 }))
+      const hundred = await readActivity(ofBoth({ limit: 100 }))
+      expect({
+        second: { total: second.total, page: second.page, limit: second.limit, ids: second.data.map((entry) => entry.id) },
+        pastTheEnd: { total: pastTheEnd.total, page: pastTheEnd.page, limit: pastTheEnd.limit, data: pastTheEnd.data },
+        hundred: { total: hundred.total, limit: hundred.limit, ids: hundred.data.map((entry) => entry.id) },
+      }).toEqual({
+        second: { total: 10, page: 2, limit: 3, ids: all.data.slice(3, 6).map((entry) => entry.id) },
+        pastTheEnd: { total: 10, page: 5, limit: 3, data: [] },
+        hundred: { total: 10, limit: 100, ids: all.data.map((entry) => entry.id) },
+      })
+    })
+
+    /* The range is bounded as GET /admin/events's is (31 days, and an hour for a change of daylight saving time), and
+     * a page at 100 entries. */
+    it('a range over 31 days, a start after its end and a limit over 100 are refused with 400, saying why; 31 days are taken', async () => {
+      const now = Date.now()
+      const day = 24 * 60 * 60_000
+      const iso = (ms: number): string => new Date(ms).toISOString()
+      const cases: Array<[string, Query]> = [
+        ['32 days', ofBoth({ startDate: iso(now - 32 * day), endDate: iso(now) })],
+        ['31 days', ofBoth({ startDate: iso(now - 31 * day), endDate: iso(now) })],
+        ['start after end', ofBoth({ startDate: iso(now), endDate: iso(now - day) })],
+        ['limit 101', ofBoth({ limit: 101 })],
+      ]
+      /* dmi-api's error envelope: `errors` lists the reasons, `message` repeats a single one, and a validation failure's
+       * `message` is the exception's generic one. */
+      const answers: Array<{ request: string, status: number, message?: unknown, errors?: unknown }> = []
+      for (const [request, params] of cases) {
+        const response = await admin.get('/admin/activity-log', params)
+        answers.push(response.status === 200
+          ? { request, status: response.status }
+          : { request, status: response.status, message: response.body?.message, errors: response.body?.errors })
+      }
+      expect(answers).toEqual([
+        { request: '32 days', status: 400, message: 'Date range cannot exceed 31 days', errors: ['Date range cannot exceed 31 days'] },
+        { request: '31 days', status: 200 },
+        { request: 'start after end', status: 400, message: 'startDate must be before or equal to endDate', errors: ['startDate must be before or equal to endDate'] },
+        { request: 'limit 101', status: 400, message: 'Bad Request Exception', errors: ['limit must not be greater than 100'] },
+      ])
+    })
+
+    it("the activity log refuses a request without an admin token, and an organization's API key is none", async () => {
+      const anonymous = await ApiClient.create().get('/admin/activity-log')
+      const withApiKey = await a.api.get('/admin/activity-log')
+      const refusal = (response: ApiResponse): { status: number, message: unknown, errors: unknown, data: unknown } =>
+        ({ status: response.status, message: response.body?.message, errors: response.body?.errors, data: response.body?.data })
+      expect({ anonymous: refusal(anonymous), withApiKey: refusal(withApiKey) }).toEqual({
+        anonymous: { status: 401, message: 'Unauthorized', errors: ['Unauthorized'], data: undefined },
+        withApiKey: { status: 401, message: 'Unauthorized', errors: ['Unauthorized'], data: undefined },
+      })
+    })
+
+    /* The practice picker of the activity log's filters: by default the Admin API lists only practices with a running
+     * integration, and with includeInactive=true every practice, a deleted one too, without its integrations (whose
+     * options would be decrypted to be served). The loop's own practice, whose integration runs, is the one the
+     * default does list. */
+    it('GET /admin/practices?includeInactive=true lists a practice whose integration is stopped and a deleted one, without integrations; the default lists neither', async () => {
+      const loopStatus = expectOk<{ status: string }>(await org.api.get(`/integrations/${org.integrationId}`), "read the loop's integration").status
+      expect({ loopIntegration: loopStatus }).toEqual({ loopIntegration: 'RUNNING' })
+
+      const ids = [a.practiceId, b.practiceId, org.practiceId].join(',')
+      const listed = async (params: Query): Promise<{ ids: string[], text: string, integrations: boolean }> => {
+        const response = await admin.get('/admin/practices', { ids, limit: 50, ...params })
+        const body = expectOk<{ data: Array<{ id: string, integrations?: unknown }> }>(response, `list practices with ${JSON.stringify(params)}`)
+        return { ids: body.data.map((practice) => practice.id).sort(), text: response.text, integrations: body.data.some((practice) => practice.integrations !== undefined) }
+      }
+      const byDefault = await listed({})
+      const inactiveToo = await listed({ includeInactive: true })
+      expect({
+        byDefault: byDefault.ids,
+        inactiveToo: inactiveToo.ids,
+        inactiveTooHasIntegrations: inactiveToo.integrations,
+        inactiveTooHasIntegrationOptions: inactiveToo.text.includes('integrationOptions'),
+      }).toEqual({
+        byDefault: [org.practiceId],
+        inactiveToo: [a.practiceId, b.practiceId, org.practiceId].sort(),
+        inactiveTooHasIntegrations: false,
+        inactiveTooHasIntegrationOptions: false,
+      })
+    })
+
+    /* Without a range the log reads the last 7 days. Two of B's entries are moved back in MySQL, its create by 8 days
+     * and its start by 6: the default leaves out the first and keeps the second, and a range back 9 days lists both.
+     * Last in the describe: the tests above read B's entries where they were made. */
+    it('by default the log reads the last 7 days: an entry 8 days old is left out and one 6 days old is not, and a range back 9 days lists both', async () => {
+      const moved: number[] = []
+      for (const [action, days] of [['create', 8], ['start', 6]] as Array<[string, number]>) {
+        const result = await query<any>(
+          'UPDATE `integration_log_entry` SET `createdAt` = DATE_SUB(`createdAt`, INTERVAL ? DAY) WHERE `integrationId` = ? AND `action` = ?',
+          [days, b.integrationId, action],
+        )
+        moved.push((result as unknown as { affectedRows: number }).affectedRows)
+      }
+      expect(moved).toEqual([1, 1])
+
+      const day = 24 * 60 * 60_000
+      const now = Date.now()
+      const actions = async (params: Query): Promise<string[]> =>
+        (await readActivity({ organizations: b.organizationId, limit: 50, ...params })).data.map((entry) => entry.action)
+      expect({
+        byDefault: await actions({}),
+        backNineDays: await actions({ startDate: new Date(now - 9 * day).toISOString(), endDate: new Date(now).toISOString() }),
+        fromNineToSevenDaysBack: await actions({ startDate: new Date(now - 9 * day).toISOString(), endDate: new Date(now - 7 * day).toISOString() }),
+      }).toEqual({
+        byDefault: ['delete', 'start'],
+        backNineDays: ['delete', 'start', 'create'],
+        fromNineToSevenDaysBack: ['create'],
       })
     })
   })
@@ -2335,6 +2719,85 @@ describe('the loop outlives its broker, Redis and engine going away (service con
     expect({ overlappingAfter: overlappingAfter.map(({ status }) => status), held: split(overlappingAfter) })
       .toEqual({ overlappingAfter: [200, 200], held: true })
   }, 120_000)
+
+  /* ---- nominal-systems/dmi-api#436: an update answers while the broker is down ----
+   *
+   * When an integration's options change (PATCH /integrations/:id) or its provider configuration does
+   * (PUT /providers/:providerId/configurations/:id), dmi-api tells the engine of each running integration with an MQTT
+   * event (IntegrationsService.updateJobs). An event expects no reply, and dmi-api has always sent it and answered
+   * the request without waiting for the publish: with the broker down, mqtt.js queues the event until it reconnects,
+   * and the request is answered in milliseconds all the same. nominal-systems/dmi-api#436 as proposed waits for the
+   * publish, so with the broker down both requests go unanswered until the broker is back. This test pins the
+   * answer: both requests, sent to this describe's running integration with the broker stopped, are answered 200
+   * within a few seconds. The bodies carry the options and the configuration the integration already has.
+   *
+   * What the engine does with an update sent during the outage is not asserted here: this test is about the
+   * answer. After the broker is back, the test waits until a device lookup is answered, which needs an engine
+   * on the broker again, and until the integration polls again, so the test after it starts from a working loop. */
+  it('an options update and a configuration update on a running integration are answered while the broker is down (nominal-systems/dmi-api#436)', async () => {
+    const faults = serviceFaults()
+    const answerWithinMs = 5_000
+    const quick = org.api.withTimeout(answerWithinMs)
+    const send = async (route: string, request: () => Promise<ApiResponse>): Promise<{ route: string, answer: string, ms: number }> => {
+      const started = Date.now()
+      try {
+        const response = await request()
+        return { route, answer: `HTTP ${response.status}`, ms: Date.now() - started }
+      } catch (error) {
+        return { route, answer: `no answer within ${answerWithinMs} ms (${(error as Error).name})`, ms: Date.now() - started }
+      }
+    }
+    /* dmi-api tells the engine of an update only for a running integration. */
+    const before = expectOk<{ status: string }>(await org.api.get(`/integrations/${org.integrationId}`), 'read the integration').status
+    expect({ integration: before }).toEqual({ integration: 'RUNNING' })
+
+    let stopped: Disruption
+    let answers: Array<{ route: string, answer: string, ms: number }>
+    try {
+      stopped = await faults.stop(BROKER)
+      /* dmi-api's MQTT client sees the connection close at once; a second for it to be offline for sure. */
+      await sleep(1_000)
+      answers = [
+        await send('PATCH /integrations/:id', async () => await quick.patch(`/integrations/${org.integrationId}`, {
+          integrationOptions: { username: env.idexx.username, password: env.idexx.password, locale: env.idexx.locale },
+        })),
+        await send('PUT /providers/idexx/configurations/:id', async () => await quick.put(`/providers/idexx/configurations/${org.providerConfigurationId}`, {
+          configuration: {
+            orderingBaseUrl: env.idexx.orderingBaseUrl,
+            resultBaseUrl: env.idexx.resultBaseUrl,
+            'X-Pims-Id': env.idexx.pimsId,
+            'X-Pims-Version': env.idexx.pimsVersion,
+          },
+        })),
+      ]
+    } finally {
+      await faults.restore(BROKER)
+    }
+    console.log(`[idexx-scenario] updates with the broker stopped -> ${JSON.stringify(answers)}`)
+
+    /* The loop is whole again before anything is asserted: an engine answers on the broker, and the integration polls. */
+    const lookups = await pollUntil(
+      async () => (await org.api.get(`/providers/idexx/devices?integrationId=${org.integrationId}`)).status,
+      (status) => status === 200,
+      60_000,
+      1_000,
+    )
+    const pollsOf = async (): Promise<number> =>
+      expectOk<{ polls: Record<string, { results: number }> }>(await mock.get('/__control__/polls'), 'read the mock poll counts').polls[env.idexx.username]?.results ?? 0
+    const polledBefore = await pollsOf()
+    const polledAfter = await pollUntil(pollsOf, (count) => count > polledBefore, 4 * pollMs + 10_000, 500)
+    expect({ deviceLookupAfterTheBroker: lookups, pollingAfterTheBroker: polledAfter > polledBefore }).toEqual({
+      deviceLookupAfterTheBroker: 200,
+      pollingAfterTheBroker: true,
+    })
+
+    expect(stopped.containers).toEqual([`${env.composeProject}-${BROKER}-1`])
+    /* THE POINT OF THIS TEST: each route answered, and within the bound. */
+    expect(answers.map(({ route, answer }) => ({ route, answer }))).toEqual([
+      { route: 'PATCH /integrations/:id', answer: 'HTTP 200' },
+      { route: 'PUT /providers/idexx/configurations/:id', answer: 'HTTP 200' },
+    ])
+  }, 2 * 5_000 + 60_000 + 4 * 3_000 + 10_000 + 60_000)
 
   /* ---- dmi-api#399 guard ----
    *

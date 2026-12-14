@@ -31,6 +31,8 @@ stay reusable as a conformance suite. Two setup steps could go over HTTP and do 
 the route that exists for it is broken and pinned by a tripwire (see "Tripwires"): the shared
 seeder inserts each user over SQL, because `POST /users` answers 500, and the two engine loops
 insert their provider's reference data, because `POST /admin/refs/sync/<provider>` stores nothing.
+A third is the idexx loop's activity-log describe, which soft-deletes a practice over SQL, because
+`DELETE /practices/:id` answers 404 to the organization that owns the practice.
 Everything after that, from login to orders, is real HTTP.
 
 ## Requirements
@@ -517,9 +519,12 @@ Redis answers (dmi-engine-idexx-integration#74); after Redis is flushed, dmi-api
 `ensure-integration-status` brings polling back, retrying an integration
 whose engine missed its first attempt (dmi-api#346); and after a broker restart, device lookups and
 order placement get their replies again, at worst after one timeout, including two lookups in flight
-at once (dmi-api#367). Its last test sends dmi-api a SIGTERM with a device lookup held in flight at
-the mock: the lookup gets its answer after dmi-api has stopped taking connections, and dmi-api exits
-within `SHUTDOWN_TIMEOUT_MS` and is started again
+at once (dmi-api#367); and with the broker stopped, an update of a running integration's options and
+one of its provider configuration are each answered 200 within 5 s, as dmi-api answers them without
+waiting for the engine's update event to be published
+([dmi-api#436](https://github.com/nominal-systems/dmi-api/pull/436)). Its last test sends dmi-api a
+SIGTERM with a device lookup held in flight at the mock: the lookup gets its answer after dmi-api has
+stopped taking connections, and dmi-api exits within `SHUTDOWN_TIMEOUT_MS` and is started again
 ([dmi-api#399](https://github.com/nominal-systems/dmi-api/pull/399)). Which way it exits is not
 asserted, and every run so far has had the same one: at the deadline, with code 1, about 10 s after
 the signal, the lookup answered at about 6.9 s. The lookup's keep-alive connection is busy when the
@@ -1164,11 +1169,16 @@ scenarios/
                               (dmi-engine-idexx-integration#81, #83, #93), and two results polls in
                               flight deliver a batch once (dmi-engine-idexx-integration#88); the loop
                               outlives Redis frozen (dmi-engine-idexx-integration#74) and flushed
-                              (dmi-api#346), the broker restarted (dmi-api#367) and dmi-api stopped
-                              with a request in flight (dmi-api#399); an organization starts and stops
+                              (dmi-api#346), the broker restarted (dmi-api#367), updates answered with
+                              the broker stopped (dmi-api#436) and dmi-api stopped with a request in
+                              flight (dmi-api#399); an organization starts and stops
                               its own integration with its API key, read from the provider's side
                               (dmi-api#424); the integration's log names who started, stopped and
-                              deleted it (dmi-api#306); a report is republished (dmi-api#388), an
+                              deleted it (dmi-api#306), and who created and updated it, the Admin
+                              API's activity log reads every integration's entries with their practice,
+                              organization and provider, a deleted integration's too, by each of its
+                              filters, and its practice list can include inactive practices
+                              (dmi-api#436); a report is republished (dmi-api#388), an
                               audit record the database refuses is stored without its body
                               (dmi-api#332), the audit count stops at 1,000 (dmi-api#408), and a 401
                               ends one results poll, not three (dmi-engine-idexx-integration#84)
