@@ -31,8 +31,8 @@ stay reusable as a conformance suite. Two setup steps could go over HTTP and do 
 the route that exists for it is broken and pinned by a tripwire (see "Tripwires"): the shared
 seeder inserts each user over SQL, because `POST /users` answers 500, and the two engine loops
 insert their provider's reference data, because `POST /admin/refs/sync/<provider>` stores nothing.
-A third is the idexx loop's activity-log describe, which soft-deletes a practice over SQL, because
-`DELETE /practices/:id` answers 404 to the organization that owns the practice.
+A third is not pinned yet: the idexx loop's activity-log describe soft-deletes a practice over SQL,
+because `DELETE /practices/:id` answers 404 to the organization that owns the practice.
 Everything after that, from login to orders, is real HTTP.
 
 ## Requirements

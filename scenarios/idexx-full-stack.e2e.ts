@@ -2292,11 +2292,17 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
         ['organizations=A, actions=update, actorTypes=admin', { organizations: a.organizationId, actions: 'update', actorTypes: 'admin', limit: 50 },
           where(({ org, action, actorType }) => org === 'a' && action === 'update' && actorType === 'admin')],
       ]
-      for (const [filter, query, expected] of cases) {
+      /* Every case read first and asserted at once, keyed by the filter, so that a failure names each case that
+       * differs, and one filter's regression cannot hide another's. */
+      const received: Record<string, { total: number, entries: Array<Step & { org: string }> }> = {}
+      for (const [filter, query] of cases) {
         const page = await readActivity(query)
-        expect({ filter, total: page.total, entries: page.data.map((entry) => ({ org: entry.resourceId === a.integrationId ? 'a' : entry.resourceId === b.integrationId ? 'b' : entry.resourceId, ...step(entry) })) })
-          .toEqual({ filter, total: expected.length, entries: expected })
+        received[filter] = {
+          total: page.total,
+          entries: page.data.map((entry) => ({ org: entry.resourceId === a.integrationId ? 'a' : entry.resourceId === b.integrationId ? 'b' : entry.resourceId, ...step(entry) })),
+        }
       }
+      expect(received).toEqual(Object.fromEntries(cases.map(([filter, , expected]) => [filter, { total: expected.length, entries: expected }])))
     })
 
     /* The filter is a substring match (LIKE '%…%'), with the term's own `%`, `_` and `!` escaped by `!`. A's name holds
