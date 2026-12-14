@@ -1902,8 +1902,8 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
    * the organization's start, then its create. The sequence does not read the same both ways, so a log served oldest
    * first fails on its entries, not only on their times. A start that finds the integration running asks nothing of
    * the engine and must add nothing, from either API. A restart is one entry, and a delete with the organization's
-   * provider configuration is recorded too. (The integration's own delete, DELETE /integrations/:id, is covered by
-   * dmi-api's unit tests. Its updates, which nominal-systems/dmi-api#436 also logs, are the next describe's.)
+   * provider configuration is recorded too. (The integration's own delete, from either API, is the dmi-api#342 block,
+   * last in this describe. Its updates, which nominal-systems/dmi-api#436 also logs, are the next describe's.)
    *
    * Late in the file, for the reason the block above is: its integration polls the mock while it runs. */
   describe('an integration\'s log names who started and stopped it, newest first (dmi-api#306)', () => {
@@ -2531,6 +2531,346 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
       const read = await a.api.get(`/practices/${practiceIdC}`)
       expect({ deleted: deleted.status, readAfter: read.status }).toEqual({ deleted: 204, readAfter: 404 })
     })
+  })
+
+  /* dmi-api#342: the Admin UI removes an integration (its Remove action, dmi-api-admin-ui#156) with dmi-api's
+   * DELETE /admin/integrations/:id, which asks the engine to stop the integration, soft-deletes it and writes the delete
+   * to its log. The UI offers it only for a STOPPED or NEW integration, and its confirmation dialog promises what this
+   * block pins from the caller's side: the integration can never be started again, from the Admin API or with the
+   * organization's key (the list's batch start calls the per-integration start route); it is gone from the Admin API's
+   * integrations list and from the organization's GET /integrations; the PIMS is not told, and an order it still sends
+   * through the integration is refused; and the log records the delete with the admin's name. Its orders stay in DMI,
+   * but today the PIMS can neither read nor cancel them: the tripwire at the end (dmi-api#434). Another organization's
+   * key cannot delete an integration that is not its own.
+   *
+   * Three integrations of one organization, each with an IDEXX username of its own, so that the mock's poll counts
+   * (GET /__control__/polls) tell them apart. `removed` polls, takes an order, and is stopped and then removed from the
+   * Admin API, as the UI does it. `running` is removed while it still polls: the route stops it in the engine itself, and
+   * only an integration that is still polling can show that it did. `deleted` is stopped and then deleted with the
+   * organization's own key (DELETE /integrations/:id), the route the PIMS would call to remove one itself. That the admin
+   * route answers 200 when the engine's stop fails, which is why the UI asks for a stop first, is pinned in the fast
+   * suite (engine-failures.e2e.ts), where no engine answers.
+   *
+   * Last in the file, for the reason the blocks above are: its integrations poll the mock while they run. Nothing
+   * here seeds a result, and each integration is stopped before the block ends. */
+  describe('an integration removed from either API cannot be read, started, listed or ordered through again, and the engine stops polling for it (dmi-api#342)', () => {
+    const pollMs = Number(process.env.HARNESS_IDEXX_POLL_MS || 3_000)
+    /* Unique per run, as in the dmi-api#424 block, so that a warm rerun never counts a previous run's polls. */
+    const run = randomUUID().slice(0, 8)
+    const usernames = { removed: `remove-${run}`, running: `remove-running-${run}`, deleted: `remove-own-${run}` }
+    const notFound = { status: 404, message: 'The integration was not found' }
+    let owner: SeededOrg
+    let organizationName: string
+    let removedId: string
+    let runningId: string
+    let deletedId: string
+    /* The order placed through `removed` before it was removed, and what its results read answered then. */
+    let removedOrderId: string
+    let liveResults: { status: number, message: unknown }
+
+    interface PollCounts { results: number, orders: number }
+    const pollsOf = async (username: string): Promise<PollCounts> => {
+      const { polls } = expectOk<{ polls: Record<string, PollCounts> }>(
+        await mock.get('/__control__/polls'),
+        'read the mock poll counts',
+      )
+      return polls[username] ?? { results: 0, orders: 0 }
+    }
+    const pollsOfBoth = async (): Promise<{ removed: PollCounts, running: PollCounts }> =>
+      ({ removed: await pollsOf(usernames.removed), running: await pollsOf(usernames.running) })
+
+    interface LogEntry { action: string, actorType: string, actor: string, error: string | null }
+    const readLog = async (integrationId: string): Promise<{ total: number, entries: LogEntry[] }> => {
+      const log = expectOk<{ total: number, data: LogEntry[] }>(
+        await admin.get(`/admin/integrations/${integrationId}/log`, { limit: 50 }),
+        'read the integration log',
+      )
+      return { total: log.total, entries: log.data.map(({ action, actorType, actor, error }) => ({ action, actorType, actor, error })) }
+    }
+
+    /* The organization's integrations as each API lists them, by id. */
+    const listed = async (): Promise<{ admin: string[], organization: string[] }> => {
+      const adminList = expectOk<{ data: Array<{ id: string }> }>(
+        await admin.get('/admin/integrations', { organizations: owner.organizationId, limit: 50 }),
+        "list the organization's integrations from the Admin API",
+      )
+      const ownList = expectOk<Array<{ id: string }>>(
+        await owner.api.get('/integrations'),
+        "list the organization's integrations with its key",
+      )
+      return {
+        admin: adminList.data.map((integration) => integration.id).sort(),
+        organization: ownList.map((integration) => integration.id).sort(),
+      }
+    }
+
+    /* An answer as one value, so that a red names the route, its status and its message together. */
+    const answer = (route: string, response: ApiResponse): { route: string, status: number, message: unknown } =>
+      ({ route, status: response.status, message: response.body?.message })
+
+    beforeAll(async () => {
+      const idexxOptions = (username: string): Record<string, unknown> =>
+        ({ username, password: env.idexx.password, locale: env.idexx.locale })
+      owner = await seedOrganization(ApiClient.create(), 'idexx-remove', {
+        providerId: 'idexx',
+        configuration: {
+          orderingBaseUrl: env.idexx.orderingBaseUrl,
+          resultBaseUrl: env.idexx.resultBaseUrl,
+          'X-Pims-Id': env.idexx.pimsId,
+          'X-Pims-Version': env.idexx.pimsVersion,
+        },
+        integrationOptions: idexxOptions(usernames.removed),
+      })
+      removedId = owner.integrationId
+      const another = async (username: string): Promise<string> => expectOk<{ id: string }>(
+        await owner.api.post('/integrations', {
+          practiceId: owner.practiceId,
+          providerConfigurationId: owner.providerConfigurationId,
+          integrationOptions: idexxOptions(username),
+        }),
+        'create another integration',
+      ).id
+      runningId = await another(usernames.running)
+      deletedId = await another(usernames.deleted)
+      organizationName = expectOk<{ name: string }>(
+        await owner.jwt.get(`/organizations/${owner.organizationId}`),
+        'read the organization',
+      ).name
+    }, 60_000)
+
+    afterAll(async () => {
+      /* With the Admin API's forced stop, which finds a deleted integration too: if a delete ever leaves the engine
+       * polling for one, its polls must still end with this block, or the next describe would share the mock's results
+       * feed with them. */
+      for (const id of [removedId, runningId, deletedId]) {
+        if (admin != null && id != null) {
+          await admin.post(`/admin/integrations/${id}/stop`, undefined, { force: true }).catch(() => undefined)
+        }
+      }
+    })
+
+    it('the organization\'s integrations are listed, two of them poll the provider, and one takes an order', async () => {
+      for (const id of [removedId, runningId]) {
+        const response = await admin.post(`/admin/integrations/${id}/start`)
+        expect({ status: response.status, body: response.body }).toEqual({ status: 201, body: { ok: 'Integration started' } })
+      }
+      const polls = await pollUntil(
+        pollsOfBoth,
+        (counts) => Object.values(counts).every(({ results, orders }) => results > 0 && orders > 0),
+        4 * pollMs + 15_000,
+        500,
+      )
+      console.log(`[idexx-scenario] polls before the removals -> ${JSON.stringify(polls)}`)
+      expect({
+        removed: { resultsPolled: polls.removed.results > 0, ordersPolled: polls.removed.orders > 0 },
+        running: { resultsPolled: polls.running.results > 0, ordersPolled: polls.running.orders > 0 },
+      }).toEqual({
+        removed: { resultsPolled: true, ordersPolled: true },
+        running: { resultsPolled: true, ordersPolled: true },
+      })
+
+      const payload = refMappedOrderPayload({ testCodes: [{ code: serviceCode }], devices: [deviceSerial], integrationId: removedId })
+      const created = expectOk<{ id: string, externalId: string }>(
+        await owner.api.post('/orders', payload),
+        'place an order through the integration to be removed',
+      )
+      removedOrderId = created.id
+      /* IDEXX received it: the positive control for the refused order's lookup below. */
+      const received = expectOk<{ idexxOrderId: string }>(
+        await mock.get(`/__control__/orders/${payload.requisitionId as string}`),
+        'read the order from the mock control plane',
+      )
+      expect(received.idexxOrderId).toBe(created.externalId)
+      /* What the PIMS reads for the order while its integration is live, for the dmi-api#434 tripwire below. */
+      const read = await owner.api.get(`/orders/${removedOrderId}`)
+      const results = await owner.api.get(`/orders/${removedOrderId}/result.json`)
+      liveResults = { status: results.status, message: results.body?.message }
+      console.log(`[idexx-scenario] the order before the removal -> read ${read.status}, results ${JSON.stringify(liveResults)}`)
+      expect(read.status).toBe(200)
+
+      const all = [removedId, runningId, deletedId].sort()
+      expect(await listed()).toEqual({ admin: all, organization: all })
+    }, 4 * pollMs + 60_000)
+
+    /* As the Admin UI does it: a stop, then the delete, which answers 200 with no body. */
+    it('stopped and then removed as the admin: 200, with an empty body', async () => {
+      const stopped = await admin.post(`/admin/integrations/${removedId}/stop`)
+      expect({ status: stopped.status, body: stopped.body }).toEqual({ status: 201, body: { ok: 'Integration stopped' } })
+
+      const removed = await admin.delete(`/admin/integrations/${removedId}`)
+      expect({ status: removed.status, text: removed.text }).toEqual({ status: 200, text: '' })
+    }, 30_000)
+
+    /* "It can never be started again": not from its page (the Admin API's start), not by the list's batch start (the
+     * same route, once per integration), not by a restart, and not with the organization's key. Neither API reads it
+     * either. That the refused starts did not reach the engine is in the poll check below. */
+    it('neither API can read, start or restart it again: 404', async () => {
+      const answers = [
+        answer('admin read', await admin.get(`/admin/integrations/${removedId}`)),
+        answer('admin start', await admin.post(`/admin/integrations/${removedId}/start`)),
+        answer('organization read', await owner.api.get(`/integrations/${removedId}`)),
+        answer('organization start', await owner.api.post(`/integrations/${removedId}/start`)),
+        answer('admin restart', await admin.post(`/admin/integrations/${removedId}/restart`)),
+        answer('organization restart', await owner.api.post(`/integrations/${removedId}/restart`)),
+      ]
+      expect(answers).toEqual(
+        ['admin read', 'admin start', 'organization read', 'organization start', 'admin restart', 'organization restart']
+          .map((route) => ({ route, ...notFound })),
+      )
+    })
+
+    /* The organization's two other integrations are still listed, so an empty or broken list cannot pass for this. */
+    it("it is in neither the Admin API's integrations list nor the organization's", async () => {
+      const left = [runningId, deletedId].sort()
+      expect(await listed()).toEqual({ admin: left, organization: left })
+    })
+
+    /* The PIMS is not told of the removal. An order it still sends through the integration is refused before the
+     * engine is asked, so IDEXX never sees it. */
+    it('an order the PIMS still sends through it is refused with 404, and does not reach IDEXX', async () => {
+      const payload = refMappedOrderPayload({ testCodes: [{ code: serviceCode }], devices: [deviceSerial], integrationId: removedId })
+      const response = await owner.api.post('/orders', payload)
+      expect(answer('order', response)).toEqual({ route: 'order', ...notFound })
+      expect((await mock.get(`/__control__/orders/${payload.requisitionId as string}`)).status).toBe(404)
+    })
+
+    /* "Its orders stay in DMI": the removal deletes none of them, and the order is still the integration's. Without this
+     * check, a removal that took the orders with it would show only as the dmi-api#434 tripwire firing, as if that
+     * defect were fixed. */
+    it('its order stays in DMI, still under the removed integration', async () => {
+      const rows = await query<{ id: string, integrationId: string }>(
+        'SELECT `id`, `integrationId` FROM `order` WHERE `id` = ?',
+        [removedOrderId],
+      )
+      expect(rows.map(({ id, integrationId }) => ({ id, integrationId }))).toEqual([{ id: removedOrderId, integrationId: removedId }])
+    })
+
+    /* The log (dmi-api#306), newest first: the delete, by the admin (`Admin`, the jwt strategy's subject), with no
+     * error, since the engine answered the stop; then the stop and the start before it. */
+    it("its log's newest entry is the delete, by the admin, with no error", async () => {
+      expect(await readLog(removedId)).toEqual({
+        total: 3,
+        entries: [
+          { action: 'delete', actorType: 'admin', actor: 'Admin', error: null },
+          { action: 'stop', actorType: 'admin', actor: 'Admin', error: null },
+          { action: 'start', actorType: 'admin', actor: 'Admin', error: null },
+        ],
+      })
+    })
+
+    it('a second delete answers 404, and adds nothing to the log', async () => {
+      expect(answer('admin delete', await admin.delete(`/admin/integrations/${removedId}`)))
+        .toEqual({ route: 'admin delete', ...notFound })
+      expect((await readLog(removedId)).total).toBe(3)
+    })
+
+    /* The route stops the integration in the engine (the engine's Remove), not only in dmi-api's database. `running` is
+     * removed while it polls, and from then on neither it nor `removed`, whose refused starts above must not have
+     * reached the engine, may poll again.
+     *
+     * The race: a poll the engine had already taken up when the Remove arrived can still reach the mock after the
+     * delete has answered. The engine answers the Remove only once it has removed the repeatable jobs, so nothing is
+     * scheduled after that answer; a poll already under way reaches the mock within milliseconds, and a run that was
+     * already queued runs at most one interval later and schedules no other. So the counts are taken one interval and
+     * two seconds after the delete answered, and must not move in the three intervals after that. An integration whose
+     * jobs were left in place polls about three times on each channel in that window. */
+    it('removed while it still polls: 200, and from then on the engine polls for neither integration', async () => {
+      const before = await pollsOf(usernames.running)
+      const polling = await pollUntil(
+        async () => await pollsOf(usernames.running),
+        ({ results, orders }) => results > before.results && orders > before.orders,
+        2 * pollMs + 10_000,
+        500,
+      )
+      expect({ resultsPolled: polling.results > before.results, ordersPolled: polling.orders > before.orders })
+        .toEqual({ resultsPolled: true, ordersPolled: true })
+
+      const removed = await admin.delete(`/admin/integrations/${runningId}`)
+      expect({ status: removed.status, text: removed.text }).toEqual({ status: 200, text: '' })
+
+      await sleep(pollMs + 2_000)
+      const settled = await pollsOfBoth()
+      await sleep(3 * pollMs)
+      const later = await pollsOfBoth()
+      console.log(`[idexx-scenario] polls after the removals -> ${JSON.stringify(settled)}, three intervals later ${JSON.stringify(later)}`)
+      expect(later).toEqual(settled)
+
+      expect((await readLog(runningId)).entries).toEqual([
+        { action: 'delete', actorType: 'admin', actor: 'Admin', error: null },
+        { action: 'start', actorType: 'admin', actor: 'Admin', error: null },
+      ])
+    }, 6 * pollMs + 40_000)
+
+    /* The organization's own delete, DELETE /integrations/:id with its API key: the route the PIMS would call to remove
+     * an integration itself. Stopped first with the same key, as the Admin UI requires. It answers 204; the same reads
+     * and starts answer 404 afterwards, as does a second delete; it leaves both lists; and the log names the
+     * organization. */
+    it("the organization's own delete: 204, then 404, out of both lists, and logged under the organization's name; another organization's key cannot delete it", async () => {
+      for (const [action, ok] of [['start', 'Integration started'], ['stop', 'Integration stopped']]) {
+        const response = await owner.api.post(`/integrations/${deletedId}/${action}`)
+        expect({ action, status: response.status, body: response.body }).toEqual({ action, status: 201, body: { ok } })
+      }
+      /* Another organization (the loop's own) cannot delete it: for its key the integration does not exist. It stays
+       * listed for its owner. */
+      expect(answer("another organization's delete", await org.api.delete(`/integrations/${deletedId}`)))
+        .toEqual({ route: "another organization's delete", ...notFound })
+      expect(await listed()).toEqual({ admin: [deletedId], organization: [deletedId] })
+
+      const deleted = await owner.api.delete(`/integrations/${deletedId}`)
+      expect({ status: deleted.status, text: deleted.text }).toEqual({ status: 204, text: '' })
+
+      const answers = [
+        answer('organization read', await owner.api.get(`/integrations/${deletedId}`)),
+        answer('organization start', await owner.api.post(`/integrations/${deletedId}/start`)),
+        answer('organization delete', await owner.api.delete(`/integrations/${deletedId}`)),
+        answer('admin read', await admin.get(`/admin/integrations/${deletedId}`)),
+      ]
+      expect(answers).toEqual(
+        ['organization read', 'organization start', 'organization delete', 'admin read'].map((route) => ({ route, ...notFound })),
+      )
+      expect(await listed()).toEqual({ admin: [], organization: [] })
+
+      expect(await readLog(deletedId)).toEqual({
+        total: 3,
+        entries: [
+          { action: 'delete', actorType: 'organization', actor: organizationName, error: null },
+          { action: 'stop', actorType: 'organization', actor: organizationName, error: null },
+          { action: 'start', actorType: 'organization', actor: organizationName, error: null },
+        ],
+      })
+    }, 60_000)
+
+    /* Tripwire (dmi-api#434). The removed integration's order stays in DMI, and the PIMS still holds its id. Reading it
+     * (GET /orders/:id), asking for its results (GET /orders/:id/result.json) and cancelling it (DELETE /orders/:id)
+     * must not fail because the integration was removed. Today each answers 500: once the integration is soft-deleted,
+     * the order's `integration` relation loads as null, and getOrder, getOrderResults and cancelOrder in dmi-api's
+     * orders.service.ts destructure it. What they should answer is dmi-api#434's to decide, so the read and the cancel
+     * are held only to "not a 5xx".
+     *
+     * The results read is held to what it answered while the integration was live. result.json asks the engine for the
+     * order's results, and for this order, which has none, that answer is already a 500 before the removal (an engine
+     * defect, tracked privately). So the results read passes as "not a 5xx" or as that same answer, and stays red only
+     * for a failure the removal caused.
+     *
+     * One tripwire for the three routes: it fires once none of them fails because of the removal, so a fix of only some
+     * of them leaves it silent. The Admin UI's remove dialog states that the PIMS can no longer cancel or read these
+     * orders: whoever fixes dmi-api#434 updates that text too. */
+    tripwire('dmi-api#434', "the removed integration's order is read, asked for its results and cancelled without a failure the removal caused", async () => {
+      const answers = {
+        read: await owner.api.get(`/orders/${removedOrderId}`),
+        results: await owner.api.get(`/orders/${removedOrderId}/result.json`),
+        cancel: await owner.api.delete(`/orders/${removedOrderId}`),
+      }
+      const seen = Object.fromEntries(Object.entries(answers).map(([route, response]) =>
+        [route, { status: response.status, message: response.body?.message }]))
+      console.log(`[idexx-scenario] the removed integration's order -> ${JSON.stringify(seen)}; results before the removal ${JSON.stringify(liveResults)}`)
+      expect({
+        read: answers.read.status < 500,
+        results: answers.results.status < 500 ||
+          (seen.results.status === liveResults.status && seen.results.message === liveResults.message),
+        cancel: answers.cancel.status < 500,
+      }).toEqual({ read: true, results: true, cancel: true })
+    }, 30_000)
   })
 })
 
