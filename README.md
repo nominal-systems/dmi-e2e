@@ -27,12 +27,13 @@ It imports **nothing** from dmi-api. It talks to a running server over HTTP, and
 assertions that no HTTP route exposes — to MySQL directly via `mysql2`. Two scenarios also reach
 Mongo, via the `mongodb` driver, but only to make one of dmi-api's own writes fail on purpose
 (`src/mongo.ts`). That boundary is the whole point: the harness must survive dmi-api refactors and
-stay reusable as a conformance suite. Two setup steps could go over HTTP and do not, each because
+stay reusable as a conformance suite. Three setup steps could go over HTTP and do not, each because
 the route that exists for it is broken and pinned by a tripwire (see "Tripwires"): the shared
-seeder inserts each user over SQL, because `POST /users` answers 500, and the two engine loops
-insert their provider's reference data, because `POST /admin/refs/sync/<provider>` stores nothing.
-A third is not pinned yet: the idexx loop's activity-log describe soft-deletes a practice over SQL,
-because `DELETE /practices/:id` answers 404 to the organization that owns the practice.
+seeder inserts each user over SQL, because `POST /users` answers 500; the two engine loops insert
+their provider's reference data, because `POST /admin/refs/sync/<provider>` stores nothing; and the
+idexx loop's activity-log describe soft-deletes a practice over SQL, because `DELETE /practices/:id`
+answers 404 to the organization that owns the practice
+([dmi-api#437](https://github.com/nominal-systems/dmi-api/issues/437)).
 Everything after that, from login to orders, is real HTTP.
 
 ## Requirements

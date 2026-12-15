@@ -2217,7 +2217,8 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
      * delete (dmi-api#306). The practice is soft-deleted as well, so that all three rows the activity log joins for
      * B's entries are deleted ones. That is done in MySQL, as the practice delete does it (`deletedAt`), because the
      * organization's route for it, DELETE /practices/:id, answers 404 "The practice doesn't exist" to the
-     * organization that owns the practice. */
+     * organization that owns the practice (nominal-systems/dmi-api#437, pinned by the tripwires at the end of this
+     * describe). */
     it("an admin start no engine answers is logged with its error; deleting B's provider configuration logs the delete", async () => {
       const started = await admin.post(`/admin/integrations/${b.integrationId}/start`)
       expect({ status: started.status, body: started.body }).toEqual({
@@ -2434,6 +2435,39 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
         backNineDays: ['delete', 'start', 'create'],
         fromNineToSevenDaysBack: ['create'],
       })
+    })
+
+    /* nominal-systems/dmi-api#437: the organization's own practice routes that look the practice up by its
+     * organization. PracticesService passes the organization the API-key guard loaded as the condition
+     * (`where: { …, organization }`), and TypeORM 0.3 compares each of its properties, its createdAt and updatedAt
+     * among them: JavaScript dates, in whole milliseconds, against `datetime(6)` columns that keep microseconds. So
+     * the lookup finds nothing: DELETE /practices/:id answers 404 "The practice doesn't exist" to the organization
+     * that owns the practice, and POST /practices takes a name the organization already uses. That is why B's
+     * practice is soft-deleted in MySQL above.
+     *
+     * The tripwires below wait for the fix; this test is their live path: the organization creates a practice of its
+     * own and reads it back, the steps the tripwires start from. The duplicate name comes first, because a practice
+     * that has been deleted no longer holds its name. */
+    const practiceNameC = `practice-activity-${run}-c`
+    let practiceIdC: string
+    it("an organization creates a practice of its own and reads it back (the tripwires' path, nominal-systems/dmi-api#437)", async () => {
+      practiceIdC = expectOk<{ id: string }>(await a.api.post('/practices', { name: practiceNameC }), 'create practice C').id
+      const read = await a.api.get(`/practices/${practiceIdC}`)
+      expect({ status: read.status, name: read.body?.name }).toEqual({ status: 200, name: practiceNameC })
+    })
+
+    tripwire('dmi-api#437', "POST /practices refuses a name the organization already uses, with 409", async () => {
+      const again = await a.api.post('/practices', { name: practiceNameC })
+      expect({ status: again.status, message: again.body?.message }).toEqual({
+        status: 409,
+        message: `A practice with the name "${practiceNameC}" already exists within the organization`,
+      })
+    })
+
+    tripwire('dmi-api#437', "DELETE /practices/:id deletes the organization's own practice: 204, then 404", async () => {
+      const deleted = await a.api.delete(`/practices/${practiceIdC}`)
+      const read = await a.api.get(`/practices/${practiceIdC}`)
+      expect({ deleted: deleted.status, readAfter: read.status }).toEqual({ deleted: 204, readAfter: 404 })
     })
   })
 })
