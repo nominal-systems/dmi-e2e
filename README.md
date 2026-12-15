@@ -1162,7 +1162,9 @@ scenarios/
   event-store-throttling.e2e.ts an order survives the event store throttling its order:created write
                               (dmi-api#371): the insert and its sequence-counter write are retried,
                               and an event that still fails no longer fails the request
-  engine-failures.e2e.ts      an engine that does not answer is a 504 (devices and refs), not a 404
+  engine-failures.e2e.ts      an engine that does not answer is a 504 (devices and refs), not a 404; an
+                              integration removed while its engine does not answer is still deleted,
+                              and its log names the failed stop (dmi-api#342)
   idexx-full-stack.e2e.ts     the idexx loop (HARNESS_FULL_STACK=1); closes end to end, an order
                               throttled on every event write is still sent to the provider (dmi-api#371),
                               IDEXX calls that time out, reset or stall fail named, and a failed manifest
@@ -1179,7 +1181,9 @@ scenarios/
                               API's activity log reads every integration's entries with their practice,
                               organization and provider, a deleted integration's too, by each of its
                               filters, and its practice list can include inactive practices
-                              (dmi-api#436); a report is republished (dmi-api#388), an
+                              (dmi-api#436); an integration removed from either API cannot be read,
+                              started, listed or ordered through again, and the engine stops polling
+                              for it (dmi-api#342); a report is republished (dmi-api#388), an
                               audit record the database refuses is stored without its body
                               (dmi-api#332), the audit count stops at 1,000 (dmi-api#408), and a 401
                               ends one results poll, not three (dmi-engine-idexx-integration#84)
