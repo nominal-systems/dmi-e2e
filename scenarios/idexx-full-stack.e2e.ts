@@ -2746,14 +2746,16 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
     })
 
     /* The log (dmi-api#306), newest first: the delete, by the admin (`Admin`, the jwt strategy's subject), with no
-     * error, since the engine answered the stop; then the stop and the start before it. */
+     * error, since the engine answered the stop; then the stop and the start before it; and first of all its create, by
+     * the organization that made it (dmi-api#436). */
     it("its log's newest entry is the delete, by the admin, with no error", async () => {
       expect(await readLog(removedId)).toEqual({
-        total: 3,
+        total: 4,
         entries: [
           { action: 'delete', actorType: 'admin', actor: 'Admin', error: null },
           { action: 'stop', actorType: 'admin', actor: 'Admin', error: null },
           { action: 'start', actorType: 'admin', actor: 'Admin', error: null },
+          { action: 'create', actorType: 'organization', actor: organizationName, error: null },
         ],
       })
     })
@@ -2761,7 +2763,7 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
     it('a second delete answers 404, and adds nothing to the log', async () => {
       expect(answer('admin delete', await admin.delete(`/admin/integrations/${removedId}`)))
         .toEqual({ route: 'admin delete', ...notFound })
-      expect((await readLog(removedId)).total).toBe(3)
+      expect((await readLog(removedId)).total).toBe(4)
     })
 
     /* The route stops the integration in the engine (the engine's Remove), not only in dmi-api's database. `running` is
@@ -2798,6 +2800,7 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
       expect((await readLog(runningId)).entries).toEqual([
         { action: 'delete', actorType: 'admin', actor: 'Admin', error: null },
         { action: 'start', actorType: 'admin', actor: 'Admin', error: null },
+        { action: 'create', actorType: 'organization', actor: organizationName, error: null },
       ])
     }, 6 * pollMs + 40_000)
 
@@ -2831,11 +2834,12 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
       expect(await listed()).toEqual({ admin: [], organization: [] })
 
       expect(await readLog(deletedId)).toEqual({
-        total: 3,
+        total: 4,
         entries: [
           { action: 'delete', actorType: 'organization', actor: organizationName, error: null },
           { action: 'stop', actorType: 'organization', actor: organizationName, error: null },
           { action: 'start', actorType: 'organization', actor: organizationName, error: null },
+          { action: 'create', actorType: 'organization', actor: organizationName, error: null },
         ],
       })
     }, 60_000)

@@ -94,9 +94,11 @@ describe('engine failures', () => {
       'read the integration log',
     )
     console.log(`[engine-failures] the removed integration's log -> ${JSON.stringify(log.data)}`)
+    /* Its create (dmi-api#436), then the delete. */
     const { action, actorType, actor, error } = log.data[0]
-    expect({ total: log.total, newest: { action, actorType, actor, error } }).toEqual({
-      total: 1,
+    expect({ total: log.total, oldest: log.data[log.data.length - 1].action, newest: { action, actorType, actor, error } }).toEqual({
+      total: 2,
+      oldest: 'create',
       newest: {
         action: 'delete',
         actorType: 'admin',
