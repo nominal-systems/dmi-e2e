@@ -1729,8 +1729,8 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
    * removes them. Each step is read from the provider's side: the integration is given an IDEXX
    * username of its own, and the mock counts the polls that carry it (GET /__control__/polls).
    *
-   * AT THE END OF THE FILE ON PURPOSE, with the two log blocks after it. The mock serves one results feed
-   * to every account, so while this integration runs it would fetch and confirm a result another
+   * AT THE END OF THE FILE ON PURPOSE, with the two log blocks and the dmi-api#342 block after it. The mock serves one
+   * results feed to every account, so while this integration runs it would fetch and confirm a result another
    * test seeded, and the overlap test above counts every results poll that reaches the mock. Nothing
    * here seeds a result, and the integration is stopped before the file ends. */
   describe('an organization starts and stops its own integration with its API key (dmi-api#424)', () => {
@@ -2551,8 +2551,8 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
    * route answers 200 when the engine's stop fails, which is why the UI asks for a stop first, is pinned in the fast
    * suite (engine-failures.e2e.ts), where no engine answers.
    *
-   * Last in the file, for the reason the blocks above are: its integrations poll the mock while they run. Nothing
-   * here seeds a result, and each integration is stopped before the block ends. */
+   * Last in the loop's describe, for the reason the blocks above are: its integrations poll the mock while they run.
+   * Nothing here seeds a result, and each integration is stopped before the block ends. */
   describe('an integration removed from either API cannot be read, started, listed or ordered through again, and the engine stops polling for it (dmi-api#342)', () => {
     const pollMs = Number(process.env.HARNESS_IDEXX_POLL_MS || 3_000)
     /* Unique per run, as in the dmi-api#424 block, so that a warm rerun never counts a previous run's polls. */
@@ -2639,9 +2639,11 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
     }, 60_000)
 
     afterAll(async () => {
-      /* With the Admin API's forced stop, which finds a deleted integration too: if a delete ever leaves the engine
-       * polling for one, its polls must still end with this block, or the next describe would share the mock's results
-       * feed with them. */
+      /* With the Admin API's forced stop, which finds a deleted integration too, so that an integration still polling
+       * stops with this block and the next describe does not share the mock's results feed with it. It asks the engine
+       * only for an integration not recorded as STOPPED: one whose delete skipped its stop, or whose stop failed, which
+       * leaves the integration RUNNING. For one already STOPPED it answers 201 and asks nothing, so an engine that
+       * answered the stop and kept polling is not ended here; the poll check below is what shows that. */
       for (const id of [removedId, runningId, deletedId]) {
         if (admin != null && id != null) {
           await admin.post(`/admin/integrations/${id}/stop`, undefined, { force: true }).catch(() => undefined)
@@ -2805,9 +2807,9 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
     }, 6 * pollMs + 40_000)
 
     /* The organization's own delete, DELETE /integrations/:id with its API key: the route the PIMS would call to remove
-     * an integration itself. Stopped first with the same key, as the Admin UI requires. It answers 204; the same reads
-     * and starts answer 404 afterwards, as does a second delete; it leaves both lists; and the log names the
-     * organization. */
+     * an integration itself. Stopped first with the same key, as the Admin UI requires. It answers 204; the same reads,
+     * starts and restarts as after the admin's delete answer 404 afterwards, as does a second delete; it leaves both
+     * lists; and the log names the organization. */
     it("the organization's own delete: 204, then 404, out of both lists, and logged under the organization's name; another organization's key cannot delete it", async () => {
       for (const [action, ok] of [['start', 'Integration started'], ['stop', 'Integration stopped']]) {
         const response = await owner.api.post(`/integrations/${deletedId}/${action}`)
@@ -2823,13 +2825,17 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
       expect({ status: deleted.status, text: deleted.text }).toEqual({ status: 204, text: '' })
 
       const answers = [
+        answer('admin read', await admin.get(`/admin/integrations/${deletedId}`)),
+        answer('admin start', await admin.post(`/admin/integrations/${deletedId}/start`)),
         answer('organization read', await owner.api.get(`/integrations/${deletedId}`)),
         answer('organization start', await owner.api.post(`/integrations/${deletedId}/start`)),
+        answer('admin restart', await admin.post(`/admin/integrations/${deletedId}/restart`)),
+        answer('organization restart', await owner.api.post(`/integrations/${deletedId}/restart`)),
         answer('organization delete', await owner.api.delete(`/integrations/${deletedId}`)),
-        answer('admin read', await admin.get(`/admin/integrations/${deletedId}`)),
       ]
       expect(answers).toEqual(
-        ['organization read', 'organization start', 'organization delete', 'admin read'].map((route) => ({ route, ...notFound })),
+        ['admin read', 'admin start', 'organization read', 'organization start', 'admin restart', 'organization restart',
+          'organization delete'].map((route) => ({ route, ...notFound })),
       )
       expect(await listed()).toEqual({ admin: [], organization: [] })
 

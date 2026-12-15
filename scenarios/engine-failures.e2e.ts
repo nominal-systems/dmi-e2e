@@ -94,17 +94,26 @@ describe('engine failures', () => {
       'read the integration log',
     )
     console.log(`[engine-failures] the removed integration's log -> ${JSON.stringify(log.data)}`)
-    /* Its create (dmi-api#436), then the delete. */
-    const { action, actorType, actor, error } = log.data[0]
-    expect({ total: log.total, oldest: log.data[log.data.length - 1].action, newest: { action, actorType, actor, error } }).toEqual({
+    const organizationName = expectOk<{ name: string }>(
+      await org.jwt.get(`/organizations/${org.organizationId}`),
+      'read the organization',
+    ).name
+    /* Newest first: the delete, then its create (dmi-api#436). Compared whole, so that a short log fails on its
+     * entries rather than on reading one that is not there. */
+    expect({
+      total: log.total,
+      entries: log.data.map(({ action, actorType, actor, error }) => ({ action, actorType, actor, error })),
+    }).toEqual({
       total: 2,
-      oldest: 'create',
-      newest: {
-        action: 'delete',
-        actorType: 'admin',
-        actor: 'Admin',
-        error: expect.stringMatching(new RegExp(`stopping integration ${id}\\b.*did not respond in time`)),
-      },
+      entries: [
+        {
+          action: 'delete',
+          actorType: 'admin',
+          actor: 'Admin',
+          error: expect.stringMatching(new RegExp(`stopping integration ${id}\\b.*did not respond in time`)),
+        },
+        { action: 'create', actorType: 'organization', actor: organizationName, error: null },
+      ],
     })
   }, 30_000)
 })
