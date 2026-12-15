@@ -2082,6 +2082,8 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
     const nameA = `activity-${actorFragment}`
     const nameB = `activity-${run}-aXbYYcd`
     const integrationOptionsA = { username: `activity-${run}`, password: env.idexx.password, locale: env.idexx.locale }
+    /* The integration's poll interval, as docker-compose.yml reads it (see the #88 describe above). */
+    const pollMs = Number(process.env.HARNESS_IDEXX_POLL_MS || 3_000)
     let a: SeededOrg
     let b: SeededOrg
     let practiceNameA: string
@@ -2089,17 +2091,9 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
 
     interface Named { id: string, name: string }
     interface Context { organization: Named | null, practice: Named | null, providerId: string | null, deleted: boolean }
-    interface ActivityEntry {
-      id: number
-      createdAt: string
-      resourceType: string
-      resourceId: string
-      action: string
-      actorType: string
-      actor: string
-      error: string | null
-      context: Context
-    }
+    /* An entry as the integration's own log returns it, and as the activity log does, with what it is about. */
+    interface LogEntry { id: number, createdAt: string, action: string, actorType: string, actor: string, error: string | null }
+    interface ActivityEntry extends LogEntry { resourceType: string, resourceId: string, context: Context }
     interface ActivityPage { total: number, page: number, limit: number, data: ActivityEntry[] }
     interface Step { action: string, actorType: string, actor: string, error: string | null }
 
@@ -2107,7 +2101,7 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
       expectOk<ActivityPage>(await admin.get('/admin/activity-log', query), `read the activity log with ${JSON.stringify(query)}`)
     /* Within the two organizations, and on one page. */
     const ofBoth = (query: Query = {}): Query => ({ organizations: `${a.organizationId},${b.organizationId}`, limit: 50, ...query })
-    const step = ({ action, actorType, actor, error }: ActivityEntry): Step => ({ action, actorType, actor, error })
+    const step = ({ action, actorType, actor, error }: LogEntry): Step => ({ action, actorType, actor, error })
     const contextOf = (org: 'a' | 'b'): Context => org === 'a'
       ? { organization: { id: a.organizationId, name: nameA }, practice: { id: a.practiceId, name: practiceNameA }, providerId: 'idexx', deleted: false }
       : { organization: { id: b.organizationId, name: nameB }, practice: { id: b.practiceId, name: practiceNameB }, providerId: 'demo', deleted: true }
@@ -2175,42 +2169,61 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
 
     /* dmi-api tells the engine of an update only while the integration runs (IntegrationsService.updateJobs); either
      * way the update is one entry, by whoever sent it: the organization by its name, the admin by the jwt strategy's
-     * subject. An update the engine did not fail carries no error. */
+     * subject. An update the engine did not fail carries no error.
+     *
+     * dmi-api does not wait for the engine to handle an update, and the engine's two replicas take its messages in
+     * turn. So a stop sent right after one could remove the polling jobs before the update adds them again, and A
+     * would poll on while dmi-api has it STOPPED, taking the results the service-control describe below seeds (the
+     * mock serves one results feed to every account). Each step the engine acts on therefore has a username of its
+     * own, and the next step waits until the mock has been polled with it on both channels: the engine adds the orders
+     * poll last, so it is done with that step. That also shows that an update reaches a running integration's polls. */
     it("the organization's PATCH /integrations/:id and the admin's PATCH /admin/integrations/:id are each logged as an update, by who sent it, while the integration is NEW and while it runs", async () => {
-      const body = { integrationOptions: integrationOptionsA }
+      const optionsAs = (username: string): object => ({ integrationOptions: { ...integrationOptionsA, username } })
+      const started = integrationOptionsA.username
+      const byOrganization = `${started}-organization`
+      const byAdmin = `${started}-admin`
+      const polledAs = async (username: string): Promise<boolean> => {
+        const polls = async (): Promise<{ results: number, orders: number }> =>
+          expectOk<{ polls: Record<string, { results: number, orders: number }> }>(await mock.get('/__control__/polls'), 'read the mock poll counts')
+            .polls[username] ?? { results: 0, orders: 0 }
+        const both = ({ results, orders }: { results: number, orders: number }): boolean => results > 0 && orders > 0
+        return both(await pollUntil(polls, both, 4 * pollMs + 10_000, 250))
+      }
       const statusOf = async (): Promise<string> =>
         expectOk<{ status: string }>(await a.api.get(`/integrations/${a.integrationId}`), 'read integration A').status
-      const steps: Array<[string, () => Promise<ApiResponse>, number]> = [
-        ['organization update, NEW', async () => await a.api.patch(`/integrations/${a.integrationId}`, body), 200],
-        ['admin update, NEW', async () => await admin.patch(`/admin/integrations/${a.integrationId}`, body), 200],
-        ['organization start', async () => await a.api.post(`/integrations/${a.integrationId}/start`), 201],
-        ['organization update, RUNNING', async () => await a.api.patch(`/integrations/${a.integrationId}`, body), 200],
-        ['admin update, RUNNING', async () => await admin.patch(`/admin/integrations/${a.integrationId}`, body), 200],
+      /* The last of each: the username the engine polls with once it is done with the step. */
+      const steps: Array<[string, () => Promise<ApiResponse>, number, string?]> = [
+        ['organization update, NEW', async () => await a.api.patch(`/integrations/${a.integrationId}`, optionsAs(started)), 200],
+        ['admin update, NEW', async () => await admin.patch(`/admin/integrations/${a.integrationId}`, optionsAs(started)), 200],
+        ['organization start', async () => await a.api.post(`/integrations/${a.integrationId}/start`), 201, started],
+        ['organization update, RUNNING', async () => await a.api.patch(`/integrations/${a.integrationId}`, optionsAs(byOrganization)), 200, byOrganization],
+        ['admin update, RUNNING', async () => await admin.patch(`/admin/integrations/${a.integrationId}`, optionsAs(byAdmin)), 200, byAdmin],
         ['admin stop', async () => await admin.post(`/admin/integrations/${a.integrationId}/stop`), 201],
       ]
-      const seen: Array<{ step: string, status: number, integration: string }> = []
-      for (const [name, send, status] of steps) {
+      const seen: Array<{ step: string, integration: string, pollingJobs: number }> = []
+      for (const [name, send, status, username] of steps) {
         const response = await send()
-        seen.push({ step: name, status: response.status, integration: await statusOf() })
         expect({ step: name, status: response.status }).toEqual({ step: name, status })
+        if (username != null) expect({ step: name, polledAs: username, polled: await polledAs(username) }).toEqual({ step: name, polledAs: username, polled: true })
+        seen.push({ step: name, integration: await statusOf(), pollingJobs: (await repeatableJobsNaming(a.integrationId)).length })
       }
-      /* The updates went to an integration in the status their names say. */
-      expect(seen.map(({ step: name, integration }) => ({ step: name, integration }))).toEqual([
-        { step: 'organization update, NEW', integration: 'NEW' },
-        { step: 'admin update, NEW', integration: 'NEW' },
-        { step: 'organization start', integration: 'RUNNING' },
-        { step: 'organization update, RUNNING', integration: 'RUNNING' },
-        { step: 'admin update, RUNNING', integration: 'RUNNING' },
-        { step: 'admin stop', integration: 'STOPPED' },
+      /* The updates went to an integration in the status their names say, and the stop left nothing polling. */
+      expect(seen).toEqual([
+        { step: 'organization update, NEW', integration: 'NEW', pollingJobs: 0 },
+        { step: 'admin update, NEW', integration: 'NEW', pollingJobs: 0 },
+        { step: 'organization start', integration: 'RUNNING', pollingJobs: 2 },
+        { step: 'organization update, RUNNING', integration: 'RUNNING', pollingJobs: 2 },
+        { step: 'admin update, RUNNING', integration: 'RUNNING', pollingJobs: 2 },
+        { step: 'admin stop', integration: 'STOPPED', pollingJobs: 0 },
       ])
 
-      const log = expectOk<{ total: number, data: ActivityEntry[] }>(
+      const log = expectOk<{ total: number, data: LogEntry[] }>(
         await admin.get(`/admin/integrations/${a.integrationId}/log`, { limit: 50 }),
         'read the log of integration A',
       )
       console.log(`[idexx-scenario] integration A's log -> ${JSON.stringify(log)}`)
       expect({ total: log.total, entries: log.data.map(step) }).toEqual({ total: 7, entries: [...stepsOf('a')].reverse() })
-    }, 60_000)
+    }, 3 * (4 * pollMs + 10_000) + 60_000)
 
     /* The engine timeout is the loop's (ENGINE_RESPONSE_TIMEOUT, 10 s): the start fails then, and its entry carries the
      * error dmi-api answers with. Deleting a provider configuration soft-deletes its integrations and logs their
@@ -2232,7 +2245,7 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
         practicesDeleted: (deletedPractice as unknown as { affectedRows: number }).affectedRows,
       }).toEqual({ configuration: 204, practicesDeleted: 1 })
 
-      const log = expectOk<{ total: number, data: ActivityEntry[] }>(
+      const log = expectOk<{ total: number, data: LogEntry[] }>(
         await admin.get(`/admin/integrations/${b.integrationId}/log`, { limit: 50 }),
         'read the log of integration B',
       )
@@ -2252,10 +2265,10 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
         context: contextOf(org),
       }))
       expect({ total: page.total, page: page.page, limit: page.limit, data: page.data }).toEqual({ total: 10, page: 1, limit: 50, data: expected })
-      /* Newest first by its time, and every time within the last few minutes. */
+      /* Newest first by its time, and every time within a few minutes of now, not ahead of it either. */
       const times = page.data.map((entry) => Date.parse(entry.createdAt))
       expect({
-        everyTimeRecent: times.every((time) => Number.isFinite(time) && Date.now() - time < 10 * 60_000),
+        everyTimeRecent: times.every((time) => Number.isFinite(time) && Math.abs(Date.now() - time) < 10 * 60_000),
         newestFirst: times.every((time, index) => index === 0 || time <= times[index - 1]),
       }).toEqual({ everyTimeRecent: true, newestFirst: true })
     })
@@ -2306,21 +2319,31 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
       expect(received).toEqual(Object.fromEntries(cases.map(([filter, , expected]) => [filter, { total: expected.length, entries: expected }])))
     })
 
-    /* The filter is a substring match (LIKE '%…%'), with the term's own `%`, `_` and `!` escaped by `!`. A's name holds
-     * all three; B's matches A's fragment only as an unescaped pattern, which MySQL is asked first, so that the test
-     * shows what it claims to: a filter that did not escape them would list B's entries, and not A's. */
-    it('the actor filter matches LIKE wildcards and its escape character as themselves', async () => {
-      const [unescaped] = await query<{ a: number, b: number }>(
-        "SELECT ? LIKE ? ESCAPE '!' AS a, ? LIKE ? ESCAPE '!' AS b",
-        [nameA, `%${actorFragment}%`, nameB, `%${actorFragment}%`],
-      )
-      expect({ aMatchesUnescaped: Number(unescaped.a), bMatchesUnescaped: Number(unescaped.b) }).toEqual({ aMatchesUnescaped: 0, bMatchesUnescaped: 1 })
-
-      const page = await readActivity({ actor: actorFragment, limit: 50 })
-      expect({ total: page.total, entries: page.data.map((entry) => ({ integration: entry.resourceId, ...step(entry) })) }).toEqual({
+    /* The filter is a substring match (LIKE '%…%'), with the term's own `_`, `%` and `!` escaped by `!`. A's name holds
+     * all three. The first three terms hold one each, so that a filter which escapes two of them is caught by the
+     * third; the last is all of them, across the whole log. B's name matches each term only as an unescaped pattern,
+     * which MySQL is asked first: a filter that did not escape that character would list B's entries. */
+    it('the actor filter matches LIKE wildcards and its escape character as themselves, each of them', async () => {
+      const terms: Array<[string, Query]> = [
+        ['a_b', ofBoth({ actor: 'a_b' })],
+        ['b%c', ofBoth({ actor: 'b%c' })],
+        ['c!d', ofBoth({ actor: 'c!d' })],
+        [actorFragment, { actor: actorFragment, limit: 50 }],
+      ]
+      const unescapedMatchesB: Record<string, boolean> = {}
+      const received: Record<string, unknown> = {}
+      for (const [term, params] of terms) {
+        const [row] = await query<{ b: number }>("SELECT ? LIKE ? ESCAPE '!' AS b", [nameB, `%${term}%`])
+        unescapedMatchesB[term] = Number(row.b) === 1
+        const page = await readActivity(params)
+        received[term] = { total: page.total, entries: page.data.map((entry) => ({ integration: entry.resourceId, ...step(entry) })) }
+      }
+      const every = <T>(value: T): Record<string, T> => Object.fromEntries(terms.map(([term]) => [term, value]))
+      expect(unescapedMatchesB).toEqual(every(true))
+      expect(received).toEqual(every({
         total: 4,
         entries: [...stepsOf('a')].reverse().filter(({ actor }) => actor === nameA).map((entry) => ({ integration: a.integrationId, ...entry })),
-      })
+      }))
     })
 
     it('page 2 is the matching slice of the whole list, a page past the end is empty, and a limit of 100 is taken', async () => {
@@ -2340,14 +2363,15 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
     })
 
     /* The range is bounded as GET /admin/events's is (31 days, and an hour for a change of daylight saving time), and
-     * a page at 100 entries. */
-    it('a range over 31 days, a start after its end and a limit over 100 are refused with 400, saying why; 31 days are taken', async () => {
+     * a page at 100 entries. Half an hour either side of that bound. */
+    it('a range over 31 days and an hour, a start after its end and a limit over 100 are refused with 400, saying why; 31 days and a half-hour are taken', async () => {
       const now = Date.now()
       const day = 24 * 60 * 60_000
+      const minute = 60_000
       const iso = (ms: number): string => new Date(ms).toISOString()
       const cases: Array<[string, Query]> = [
-        ['32 days', ofBoth({ startDate: iso(now - 32 * day), endDate: iso(now) })],
-        ['31 days', ofBoth({ startDate: iso(now - 31 * day), endDate: iso(now) })],
+        ['31 days and 90 minutes', ofBoth({ startDate: iso(now - 31 * day - 90 * minute), endDate: iso(now) })],
+        ['31 days and 30 minutes', ofBoth({ startDate: iso(now - 31 * day - 30 * minute), endDate: iso(now) })],
         ['start after end', ofBoth({ startDate: iso(now), endDate: iso(now - day) })],
         ['limit 101', ofBoth({ limit: 101 })],
       ]
@@ -2361,8 +2385,8 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
           : { request, status: response.status, message: response.body?.message, errors: response.body?.errors })
       }
       expect(answers).toEqual([
-        { request: '32 days', status: 400, message: 'Date range cannot exceed 31 days', errors: ['Date range cannot exceed 31 days'] },
-        { request: '31 days', status: 200 },
+        { request: '31 days and 90 minutes', status: 400, message: 'Date range cannot exceed 31 days', errors: ['Date range cannot exceed 31 days'] },
+        { request: '31 days and 30 minutes', status: 200 },
         { request: 'start after end', status: 400, message: 'startDate must be before or equal to endDate', errors: ['startDate must be before or equal to endDate'] },
         { request: 'limit 101', status: 400, message: 'Bad Request Exception', errors: ['limit must not be greater than 100'] },
       ])
@@ -2413,15 +2437,15 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
       })
     })
 
-    /* Without a range the log reads the last 7 days. Two of B's entries are moved back in MySQL, its create by 8 days
-     * and its start by 6: the default leaves out the first and keeps the second, and a range back 9 days lists both.
-     * After the tests that read B's entries where they were made. */
-    it('by default the log reads the last 7 days: an entry 8 days old is left out and one 6 days old is not, and a range back 9 days lists both', async () => {
+    /* Without a range the log reads the last 7 days. Two of B's entries are moved back in MySQL, its create by 7 days
+     * and an hour and its start by 7 days less an hour: the default leaves out the first and keeps the second, and a
+     * range back 9 days lists both. After the tests that read B's entries where they were made. */
+    it('by default the log reads the last 7 days: an entry an hour older than that is left out and one an hour younger is not, and a range back 9 days lists both', async () => {
       const moved: number[] = []
-      for (const [action, days] of [['create', 8], ['start', 6]] as Array<[string, number]>) {
+      for (const [action, hours] of [['create', 7 * 24 + 1], ['start', 7 * 24 - 1]] as Array<[string, number]>) {
         const result = await query<any>(
-          'UPDATE `integration_log_entry` SET `createdAt` = DATE_SUB(`createdAt`, INTERVAL ? DAY) WHERE `integrationId` = ? AND `action` = ?',
-          [days, b.integrationId, action],
+          'UPDATE `integration_log_entry` SET `createdAt` = DATE_SUB(`createdAt`, INTERVAL ? HOUR) WHERE `integrationId` = ? AND `action` = ?',
+          [hours, b.integrationId, action],
         )
         moved.push((result as unknown as { affectedRows: number }).affectedRows)
       }
@@ -2444,7 +2468,8 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
 
     /* One integration's entries are few, so a read of one (`integrationId`) has neither the 7-day default nor the
      * 31-day limit: the integration's whole log can be opened from its log in the Admin UI. The dates it is given still
-     * count. It reads B's entries as the test above moved them: `create` 8 days back, `start` 6. */
+     * count. It reads B's entries as the test above moved them: `create` 7 days and an hour back, `start` an hour short of 7
+     * days. */
     it('for one integration the log reads everything: no 7-day default, no 31-day limit, and the dates given still bound it', async () => {
       const day = 24 * 60 * 60_000
       const back = (days: number): string => new Date(Date.now() - days * day).toISOString()
@@ -2476,10 +2501,18 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
      *
      * The tripwires below wait for the fix; this test is their live path: the organization creates a practice of its
      * own and reads it back, the steps the tripwires start from. The duplicate name comes first, because a practice
-     * that has been deleted no longer holds its name. */
+     * that has been deleted no longer holds its name.
+     *
+     * The lookup does find the practice when the organization's timestamps happen to be whole milliseconds (one insert
+     * sets both, so about one run in a thousand), and the tripwires would then report a fix that is not there. So this
+     * test first moves such a createdAt by a microsecond. */
     const practiceNameC = `practice-activity-${run}-c`
     let practiceIdC: string
     it("an organization creates a practice of its own and reads it back (the tripwires' path, nominal-systems/dmi-api#437)", async () => {
+      await query(
+        'UPDATE `organization` SET `createdAt` = `createdAt` + INTERVAL 1 MICROSECOND WHERE `id` = ? AND MICROSECOND(`createdAt`) % 1000 = 0',
+        [a.organizationId],
+      )
       practiceIdC = expectOk<{ id: string }>(await a.api.post('/practices', { name: practiceNameC }), 'create practice C').id
       const read = await a.api.get(`/practices/${practiceIdC}`)
       expect({ status: read.status, name: read.body?.name }).toEqual({ status: 200, name: practiceNameC })
@@ -2708,7 +2741,7 @@ describe('the loop outlives its broker, Redis and engine going away (service con
 
     const completed = await pollUntil(async () => await orderStatus(orderId), (status) => status === 'COMPLETED', 60_000, 1_000)
     expect(completed).toBe('COMPLETED')
-  }, 30_000 + 4 * 3_000 + 120_000 + 60_000 + 30_000)
+  }, 30_000 + 4 * pollMs + 120_000 + 60_000 + 30_000)
 
   /* ---- dmi-api#367 guard ----
    *
@@ -2866,7 +2899,7 @@ describe('the loop outlives its broker, Redis and engine going away (service con
       { route: 'PATCH /integrations/:id', answer: 'HTTP 200' },
       { route: 'PUT /providers/idexx/configurations/:id', answer: 'HTTP 200' },
     ])
-  }, 2 * 5_000 + 60_000 + 4 * 3_000 + 10_000 + 60_000)
+  }, 2 * 5_000 + 60_000 + 4 * pollMs + 10_000 + 60_000)
 
   /* ---- dmi-api#399 guard ----
    *
