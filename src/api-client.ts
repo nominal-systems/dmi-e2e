@@ -20,6 +20,7 @@ export class ApiClient {
   private constructor (
     private readonly baseUrl: string,
     private readonly authHeaders: Record<string, string>,
+    private readonly timeoutMs: number = env.timeouts.requestMs,
   ) {}
 
   static create (baseUrl: string = env.baseUrl): ApiClient {
@@ -29,20 +30,27 @@ export class ApiClient {
   /* Each of these returns a new client, so a single seeded context can hand out `orgA.api` /
    * `orgB.api` views without any risk of one test mutating another's credentials. */
   anonymous (): ApiClient {
-    return new ApiClient(this.baseUrl, {})
+    return new ApiClient(this.baseUrl, {}, this.timeoutMs)
   }
 
   withBasicAuth (username: string, password: string): ApiClient {
     const encoded = Buffer.from(`${username}:${password}`, 'utf8').toString('base64')
-    return new ApiClient(this.baseUrl, { authorization: `Basic ${encoded}` })
+    return new ApiClient(this.baseUrl, { authorization: `Basic ${encoded}` }, this.timeoutMs)
   }
 
   withBearer (token: string): ApiClient {
-    return new ApiClient(this.baseUrl, { authorization: `Bearer ${token}` })
+    return new ApiClient(this.baseUrl, { authorization: `Bearer ${token}` }, this.timeoutMs)
   }
 
   withApiKey (apiKey: string): ApiClient {
-    return new ApiClient(this.baseUrl, { 'x-api-key': apiKey })
+    return new ApiClient(this.baseUrl, { 'x-api-key': apiKey }, this.timeoutMs)
+  }
+
+  /* The same credentials, with requests given up on after `ms` (HARNESS_REQUEST_MS otherwise): a
+   * request with no answer by then rejects with a `TimeoutError`, for a test that asserts a route
+   * answers within a bound rather than at all. */
+  withTimeout (ms: number): ApiClient {
+    return new ApiClient(this.baseUrl, this.authHeaders, ms)
   }
 
   async get<T = Json> (path: string, query?: Query): Promise<ApiResponse<T>> {
@@ -55,6 +63,10 @@ export class ApiClient {
 
   async put<T = Json> (path: string, body?: Json): Promise<ApiResponse<T>> {
     return await this.request<T>('PUT', path, { body })
+  }
+
+  async patch<T = Json> (path: string, body?: Json): Promise<ApiResponse<T>> {
+    return await this.request<T>('PATCH', path, { body })
   }
 
   async delete<T = Json> (path: string): Promise<ApiResponse<T>> {
@@ -78,7 +90,7 @@ export class ApiClient {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(env.timeouts.requestMs),
+      signal: AbortSignal.timeout(this.timeoutMs),
     })
 
     const text = await response.text()

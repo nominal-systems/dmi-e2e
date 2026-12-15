@@ -73,6 +73,9 @@ export interface SeedOrgOptions {
    * demo provider; each full-stack loop passes its own provider's options (idexx's
    * username/password/locale, for example). */
   integrationOptions?: Record<string, unknown>
+  /* The organization's name, for a test that needs a particular one (an organization's name is the
+   * actor its integration log records). Default `org-<label>-<suffix>`. */
+  organizationName?: string
 }
 
 export async function seedOrganization (
@@ -97,7 +100,7 @@ export async function seedOrganization (
   const jwt = root.withBearer(auth.token)
 
   const organization = expectOk<{ id: string }>(
-    await jwt.post('/organizations', { name: `org-${suffix}` }),
+    await jwt.post('/organizations', { name: options.organizationName ?? `org-${suffix}` }),
     'create organization',
   )
 
