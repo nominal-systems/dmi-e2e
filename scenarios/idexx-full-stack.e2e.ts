@@ -2381,28 +2381,33 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
 
     /* The practice picker of the activity log's filters: by default the Admin API lists only practices with a running
      * integration, and with includeInactive=true every practice, a deleted one too, without its integrations (whose
-     * options would be decrypted to be served). The loop's own practice, whose integration runs, is the one the
+     * options would be decrypted to be served). Only then does it say when a practice was deleted (`deletedAt`). The loop's own practice, whose integration runs, is the one the
      * default does list. */
-    it('GET /admin/practices?includeInactive=true lists a practice whose integration is stopped and a deleted one, without integrations; the default lists neither', async () => {
+    it('GET /admin/practices?includeInactive=true lists a practice whose integration is stopped and a deleted one, with its deletedAt and without integrations; the default lists neither', async () => {
       const loopStatus = expectOk<{ status: string }>(await org.api.get(`/integrations/${org.integrationId}`), "read the loop's integration").status
       expect({ loopIntegration: loopStatus }).toEqual({ loopIntegration: 'RUNNING' })
 
       const ids = [a.practiceId, b.practiceId, org.practiceId].join(',')
-      const listed = async (params: Query): Promise<{ ids: string[], text: string, integrations: boolean }> => {
+      const listed = async (params: Query): Promise<{ ids: string[], deletedAt: Record<string, unknown>, text: string, integrations: boolean }> => {
         const response = await admin.get('/admin/practices', { ids, limit: 50, ...params })
-        const body = expectOk<{ data: Array<{ id: string, integrations?: unknown }> }>(response, `list practices with ${JSON.stringify(params)}`)
-        return { ids: body.data.map((practice) => practice.id).sort(), text: response.text, integrations: body.data.some((practice) => practice.integrations !== undefined) }
+        const body = expectOk<{ data: Array<{ id: string, deletedAt?: unknown, integrations?: unknown }> }>(response, `list practices with ${JSON.stringify(params)}`)
+        const deletedAt = Object.fromEntries(body.data.map((practice) => [practice.id, 'deletedAt' in practice ? practice.deletedAt : 'absent']))
+        return { ids: body.data.map((practice) => practice.id).sort(), deletedAt, text: response.text, integrations: body.data.some((practice) => practice.integrations !== undefined) }
       }
       const byDefault = await listed({})
       const inactiveToo = await listed({ includeInactive: true })
       expect({
         byDefault: byDefault.ids,
+        byDefaultDeletedAt: byDefault.deletedAt,
         inactiveToo: inactiveToo.ids,
+        inactiveTooDeletedAt: inactiveToo.deletedAt,
         inactiveTooHasIntegrations: inactiveToo.integrations,
         inactiveTooHasIntegrationOptions: inactiveToo.text.includes('integrationOptions'),
       }).toEqual({
         byDefault: [org.practiceId],
+        byDefaultDeletedAt: { [org.practiceId]: 'absent' },
         inactiveToo: [a.practiceId, b.practiceId, org.practiceId].sort(),
+        inactiveTooDeletedAt: { [a.practiceId]: null, [b.practiceId]: expect.stringMatching(/^\d{4}-\d\d-\d\dT/), [org.practiceId]: null },
         inactiveTooHasIntegrations: false,
         inactiveTooHasIntegrationOptions: false,
       })
@@ -2410,7 +2415,7 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
 
     /* Without a range the log reads the last 7 days. Two of B's entries are moved back in MySQL, its create by 8 days
      * and its start by 6: the default leaves out the first and keeps the second, and a range back 9 days lists both.
-     * Last in the describe: the tests above read B's entries where they were made. */
+     * After the tests that read B's entries where they were made. */
     it('by default the log reads the last 7 days: an entry 8 days old is left out and one 6 days old is not, and a range back 9 days lists both', async () => {
       const moved: number[] = []
       for (const [action, days] of [['create', 8], ['start', 6]] as Array<[string, number]>) {
@@ -2434,6 +2439,30 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
         byDefault: ['delete', 'start'],
         backNineDays: ['delete', 'start', 'create'],
         fromNineToSevenDaysBack: ['create'],
+      })
+    })
+
+    /* One integration's entries are few, so a read of one (`integrationId`) has neither the 7-day default nor the
+     * 31-day limit: the integration's whole log can be opened from its log in the Admin UI. The dates it is given still
+     * count. It reads B's entries as the test above moved them: `create` 8 days back, `start` 6. */
+    it('for one integration the log reads everything: no 7-day default, no 31-day limit, and the dates given still bound it', async () => {
+      const day = 24 * 60 * 60_000
+      const back = (days: number): string => new Date(Date.now() - days * day).toISOString()
+      const actions = async (params: Query): Promise<string[]> =>
+        (await readActivity({ integrationId: b.integrationId, limit: 50, ...params })).data.map((entry) => entry.action)
+      const reversed = await admin.get('/admin/activity-log', { integrationId: b.integrationId, startDate: back(0), endDate: back(1) })
+      expect({
+        noDates: await actions({}),
+        fortyDays: await actions({ startDate: back(40), endDate: back(0) }),
+        onlyStart: await actions({ startDate: back(7) }),
+        onlyEnd: await actions({ endDate: back(7) }),
+        startAfterEnd: { status: reversed.status, message: reversed.body?.message },
+      }).toEqual({
+        noDates: ['delete', 'start', 'create'],
+        fortyDays: ['delete', 'start', 'create'],
+        onlyStart: ['delete', 'start'],
+        onlyEnd: ['create'],
+        startAfterEnd: { status: 400, message: 'startDate must be before or equal to endDate' },
       })
     })
 
