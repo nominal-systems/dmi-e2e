@@ -1662,7 +1662,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       expect(received.orderCodes).toEqual([referenceLabCode])
     }, 60_000)
 
-    it('the engine logs the pre-order by its ClinicAccessionID, and its access token is in no log line but the shared HTTP layer\'s', async () => {
+    it('the engine logs the pre-order by its ClinicAccessionID, and its access token is in no log line', async () => {
       /* The integration used to log each pre-order as `Antech V6 pre-order placed. Finalize it at:
        * <submissionUri>`, and the link ends in the token the placement login returned, so every
        * pre-order put a live Antech credential in the engine's log. Asked for in the review of
@@ -1696,18 +1696,19 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       expect({ preOrderLines: lines.filter(placed).length }).toEqual({ preOrderLines: 1 })
       expect(masked(lines.find(placed) ?? '')).toMatch(new RegExp(`Antech V6 pre-order placed\\. ClinicAccessionID=${draftRequisitionId}$`))
 
-      /* The two kinds of line the shared HTTP layer from dmi-engine-common prints the token in, under
-       * HTTP_DEBUG, which this harness sets on the engine: a request's `accessToken` header, on a line
-       * of its own, and the interceptor's line for a test-guide request, which carries it in the
-       * query. Masking those is https://github.com/nominal-systems/dmi-engine-common/pull/32; once the
-       * engine has it, these match nothing and can go. */
-      const sharedHttpLayer = (line: string): boolean =>
-        [`"accessToken": "${token}"`, `"accessToken": "${token}",`].includes(plain(line).trim()) ||
-        (plain(line).includes('[AntechV6ApiInterceptor] GET ') && plain(line).includes(`/Tests/v6?accesstoken=${token}&`))
+      /* THE POINT OF THIS TEST: no line of the engine's log carries the token, whether it prints the
+       * pre-order's link, the token on its own, or the link encoded. */
+      expect(lines.filter((line) => line.includes(token)).map(masked)).toEqual([])
 
-      /* THE POINT OF THIS TEST: no other line of the engine's log carries the token, whether it prints
-       * the pre-order's link, the token on its own, or the link encoded. */
-      expect(lines.filter((line) => line.includes(token) && !sharedHttpLayer(line)).map(masked)).toEqual([])
+      /* And the lines that would are there, with the credential masked. dmi-engine-common's HTTP layer
+       * prints two kinds under HTTP_DEBUG, which this harness sets on the engine: a request's
+       * `accessToken` header, and the interceptor's line for a test-guide request, which carries the
+       * token in the query. It masks both since 1.8.0 (nominal-systems/dmi-engine-common#32). Without
+       * them the check above would pass on an engine that logs none of its requests. */
+      expect({
+        maskedHeader: lines.some((line) => /^"accessToken": "\*\*\*",?$/.test(plain(line).trim())),
+        maskedQuery: lines.some((line) => plain(line).includes('[AntechV6ApiInterceptor] GET ') && plain(line).includes('/Tests/v6?accesstoken=***&')),
+      }).toEqual({ maskedHeader: true, maskedQuery: true })
     }, 60_000)
 
     it('the draft is invisible to the status feeds and has no TRF, and dmi keeps it WAITING_FOR_INPUT', async () => {
