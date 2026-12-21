@@ -1403,7 +1403,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
   describe('the access token is cached across polls (dmi-engine-antech-v6-integration#69)', () => {
     /* The integration caches its access token per user and clinic, in each engine process, for 12
      * hours, and logs in again only when a call is refused with a 401: the re-login is pinned in the
-     * revocation describe below, at placement and on both polls. Before #69 it logged in before every request, so each
+     * revocation describe below, at placement and on the polls. Before #69 it logged in before every request, so each
      * orders poll and each results poll cost a login of their own. The revocation tests below lean on
      * the cache too, since their polls are refused only while they hold a token from before the
      * arming, but a red there reads as a revocation that did not take; this one names the logins. The
@@ -3721,7 +3721,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
         500,
       )
       expect(recorded.map(outcomeOf)).toEqual(['GET /LabResults/v6/GetStatus?serviceType=labOrder -> 0'])
-    }, POLL_WAIT_MS + HOLD_MS + ORDER_ACK_WAIT_MS + 30_000)
+    }, POLL_WAIT_MS + HOLD_MS + ORDER_ACK_WAIT_MS + STATUS_APPLIED_WAIT_MS + 30_000)
   })
 
   /* ---- tripwires ----
@@ -4257,11 +4257,12 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
          * as a network failure and then threw a 500, and `isUnauthorized` saw 500. The first test
          * above is the positive twin: the same revocation at placement, whose 401 always got through.
          *
-         * Two records wait for the recovery, one per feed, so a recovery of one poll alone is not
-         * enough: a draft placed before the revocation and completed after it (the orders channel,
-         * which is the only one that can move it to SUBMITTED), and an order acknowledged before it
-         * whose result is seeded after it (the results channel, the only one that writes a report
-         * FINAL). */
+         * Two records wait for the recovery, one per feed: a draft placed before the revocation and
+         * completed after it (the orders channel, which is the only one that can move it to
+         * SUBMITTED), and an order acknowledged before it whose result is seeded after it (the
+         * results channel, the only one that writes a report FINAL). They show that both feeds
+         * deliver again, not that each poll logged in for itself: the polls share one cached token,
+         * so a login by either also serves the other from its next tick. */
         const resultOrder = await placeAcknowledgedOrder('revoked token result')
         const draftPayload = payloadFor([referenceLabCode], {
           requisitionId: `hrn-v6-revoked-token-draft-${randomUUID().slice(0, 8)}`,

@@ -349,7 +349,8 @@ engine over MQTT) against a real provider loop. Which loop is picked by `HARNESS
   early only on a 401, so were that recovery to break, a test that ended with one still held would
   leave the polls failing for the rest of the run. With it, the loop shows that a placement whose
   cached token is refused with a 401 logs in again and goes through, that a refusal answered 500
-  makes nothing log in, and that both polls log in again on a 401 and deliver what waited on them
+  makes nothing log in, and that a poll refused with a 401 logs in again and both polls deliver what
+  waited on them
   ([dmi-engine-antech-v6-integration#95](https://github.com/nominal-systems/dmi-engine-antech-v6-integration/issues/95)).
   The polls can do so only because a failed call's error gets past dmi-engine-common's logging
   interceptor, since its 1.8.0
