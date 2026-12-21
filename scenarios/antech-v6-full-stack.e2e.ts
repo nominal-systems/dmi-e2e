@@ -3911,13 +3911,16 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
 
   /* ---- a failed call keeps its error ----
    *
-   * Regression guards for nominal-systems/dmi-engine-common#33, which dmi-engine runs since it took
-   * dmi-engine-common 1.8.0. Before it, the logging interceptor handed the body of a failed call to
+   * Regression guards for nominal-systems/dmi-engine-common#33 and
+   * nominal-systems/dmi-engine-common#35, which dmi-engine runs since it took dmi-engine-common
+   * 1.8.0. Before them, the logging interceptor handed the body of a failed call to
    * the integration's `extractAccessionIds`, which reads keys only a success has on the two calls
    * the polls make (`body.LabOrders` on GetStatus, `body.map` on GetAllResults). It threw a
    * TypeError, and that replaced the provider's error for everything behind the interceptor: no
-   * audit record was written, and the poll saw a 500 whatever Antech had answered. */
-  describe('a failed call keeps its error (nominal-systems/dmi-engine-common#33)', () => {
+   * audit record was written, and the poll saw a 500 whatever Antech had answered. A call that got
+   * no answer at all (its connection reset, or its body never finished) was lost the same way, on
+   * every endpoint: the interceptor read `err.response.data` on an error that has no response. */
+  describe('a failed call keeps its error (nominal-systems/dmi-engine-common#33 and nominal-systems/dmi-engine-common#35)', () => {
     afterEach(expectNothingLeftArmed)
 
     interface AuditRecord { _id: string, url: string, status: number, method: string }
@@ -3977,6 +3980,42 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
         errors: { ServiceType: ['The Service Type is invalid. Please update and try again.'] },
       })
     }, POLL_WAIT_MS + 30_000)
+
+    /* A call that gets no answer is recorded with status 0. dmi-engine-common's `BaseApiService`
+     * retries such a call once, 100 ms later, so a fault armed for one request costs one request, not
+     * the poll. dmi-api stores the record without the error's code; which failure it was is on the
+     * fault's own record. */
+    for (const failure of [
+      { name: 'reset', spec: { fault: 'reset' }, outcome: 'reset' },
+      { name: 'stalled after its headers', spec: { fault: 'stall', bytes: 0, capMs: 2_000 }, outcome: 'capped' },
+    ]) {
+      it(`a status poll whose connection is ${failure.name} is recorded in the audit trail with status 0`, async () => {
+        const since = Date.now()
+        const { result: records, fault } = await withFault({ key: 'getStatus', ...failure.spec }, async () => {
+          await pollUntil(async () => await faultOn('getStatus'), (now) => now?.requests[0]?.ms != null, POLL_WAIT_MS, 250)
+          return await pollUntil(async () => await failedStatusCalls(since), (found) => found.length > 0, POLL_WAIT_MS, 1_000)
+        })
+        expect(fired(fault)).toEqual({ hits: 1, outcomes: [failure.outcome] })
+        expect(records.map(summaryOf)).toEqual([{ method: 'GET', status: 0, feed: true }])
+      }, POLL_WAIT_MS * 2 + 30_000)
+    }
+
+    it('a placement whose connection is closed with no answer reaches the operator as `socket hang up`', async () => {
+      /* A FIN with no response, which Node's HTTP client reports as `socket hang up` (src/mock-faults;
+       * a RST is `read ECONNRESET`). A placement is not retried. The reason is what #35 adds: it hands
+       * it on as the HttpException's cause, which the integration's error mapper reads. Before, the
+       * operator got a bare `Failed to POST <url>`. */
+      const { result: response, fault } = await withFault(
+        { key: 'placeOrder', fault: 'reset', close: 'fin' },
+        async () => await org.api.post('/orders', payloadFor([KIDNEY_PANEL_CODE]), { autoSubmitOrder: true }),
+      )
+      console.log(`[antech-v6-scenario] placement reset with a FIN -> HTTP ${response.status}: ${response.text.slice(0, 300)}`)
+      expect(fired(fault)).toEqual({ hits: 1, outcomes: ['reset'] })
+      expect({ ok: response.ok, errors: response.body?.errors }).toEqual({
+        ok: false,
+        errors: [failedPost('/LabOrders/v6/Order'), 'socket hang up'],
+      })
+    }, 30_000)
 
     describe('a token Antech stops accepting (nominal-systems/dmi-engine-antech-v6-integration#95)', () => {
       /* The integration caches its token per user and clinic for 12 hours, in each engine process,

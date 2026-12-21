@@ -355,6 +355,10 @@ engine over MQTT) against a real provider loop. Which loop is picked by `HARNESS
   interceptor, since its 1.8.0
   ([dmi-engine-common#33](https://github.com/nominal-systems/dmi-engine-common/pull/33)); the loop
   also shows a status poll Antech refused in the audit trail, with its status and what Antech said.
+  One that got no answer, its connection reset or stalled after its headers, is there with status 0,
+  and a placement closed with no answer reaches the operator as
+  `["Failed to POST <url>", "socket hang up"]`
+  ([dmi-engine-common#35](https://github.com/nominal-systems/dmi-engine-common/pull/35)).
   Arming an error scenario answers with its `id`, from the same counter (`scenario.id`), and
   `DELETE /__control__/scenarios/<key>?id=<id>` disarms whichever of the key's scenario and
   transport fault is that arming, and nothing else: `cleared` says whether it was the scenario,
