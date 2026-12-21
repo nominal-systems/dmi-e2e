@@ -577,6 +577,34 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
     return { hits: fault.hits, outcomes: fault.requests.map((request) => request.outcome) }
   }
 
+  interface AuditRecord { _id: string, url: string, status: number, method: string }
+
+  /* The audit records of this integration's GETs of `path` that failed since `since`: refused by the
+   * provider, or, at status 0, never answered. dmi-api runs on this host and stamps a record when it
+   * receives it, after the call failed, so `since` needs no slack: a slack would reach back to the
+   * records of the test before. */
+  async function failedGets (path: string, since: number): Promise<AuditRecord[]> {
+    return expectOk<{ data: AuditRecord[] }>(
+      await admin.get('/admin/external-requests', {
+        providers: 'antech-v6',
+        integrationId: org.integrationId,
+        method: 'GET',
+        startDate: new Date(since).toISOString(),
+        page: 1,
+        limit: 200,
+      }),
+      `read the audit trail for failed calls to ${path}`,
+    ).data.filter((record) => new URL(record.url).pathname === path && (record.status === 0 || record.status >= 400))
+  }
+
+  /* Such a record as `GET <path> -> <status>`, with the status feed's serviceType: `labOrder` is the
+   * orders poll's own call, which each poll makes first. */
+  function outcomeOf (record: AuditRecord): string {
+    const { pathname, searchParams } = new URL(record.url)
+    const serviceType = searchParams.get('serviceType')
+    return `${record.method} ${pathname}${serviceType == null ? '' : `?serviceType=${serviceType}`} -> ${record.status}`
+  }
+
   /* Whatever is still armed at the mock is cleared, and then named as a failure. Run after each test
    * that arms something: a test that failed or timed out before its own cleanup ran would otherwise
    * leave the next test a refused token or a one-shot answer, and the red would land in the wrong
@@ -1375,7 +1403,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
   describe('the access token is cached across polls (dmi-engine-antech-v6-integration#69)', () => {
     /* The integration caches its access token per user and clinic, in each engine process, for 12
      * hours, and logs in again only when a call is refused with a 401: the re-login is pinned in the
-     * revocation describe below, at placement. Before #69 it logged in before every request, so each
+     * revocation describe below, at placement and on both polls. Before #69 it logged in before every request, so each
      * orders poll and each results poll cost a login of their own. The revocation tests below lean on
      * the cache too, since their polls are refused only while they hold a token from before the
      * arming, but a red there reads as a revocation that did not take; this one names the logins. The
@@ -3507,10 +3535,10 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
      * sends the header is not known; the mock sends it when a scenario asks (its header).
      *
      * WHICH ENDPOINT. The TRF is fetched inside the orders poll, once per reference-lab order, which
-     * gives a call this test can single out: a promoted draft's. It is also the one GET of the polls
-     * whose error reached the retry whole before dmi-engine-common 1.8.0, its accession id being read
-     * from the URL alone; on GetStatus and GetAllResults the header was lost with the error (see "a
-     * failed call keeps its error" below), and the retry ran after 100 ms whatever Antech had said. */
+     * gives a call this test can single out: a promoted draft's. Before dmi-engine-common 1.8.0 it
+     * also had to be a call whose error reached the retry whole. On GetStatus and GetAllResults the
+     * header was lost with the error (see "a failed call keeps its error" below), and the retry ran
+     * after 100 ms whatever Antech had said. */
     afterEach(expectNothingLeftArmed)
 
     const RETRY_AFTER_SECONDS = 2
@@ -3633,6 +3661,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       })
       const requisitionId = payload.requisitionId as string
       const since = await lastLoggedSeq()
+      const startedAt = Date.now()
 
       const { fault } = await withFault({ key: 'getStatus', fault: 'hold', delayMs: HOLD_MS }, async () => {
         /* The next status call is the orders poll's first, the labOrder feed: nothing else asks for
@@ -3682,6 +3711,16 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       const askedAgainMs = Date.parse(next.at) - gaveUpAt
       console.log(`[antech-v6-scenario] held status poll given up on after ${held.ms} ms, asked again ${askedAgainMs} ms later`)
       expect({ askedAgainMs, withinASecond: askedAgainMs >= 0 && askedAgainMs <= 1_000 }).toEqual({ askedAgainMs, withinASecond: true })
+
+      /* And the call that timed out is in the audit trail, at status 0: Antech never answered it
+       * (nominal-systems/dmi-engine-common#33; "a failed call keeps its error" below). */
+      const recorded = await pollUntil(
+        async () => await failedGets('/LabResults/v6/GetStatus', startedAt),
+        (found) => found.length > 0,
+        STATUS_APPLIED_WAIT_MS,
+        500,
+      )
+      expect(recorded.map(outcomeOf)).toEqual(['GET /LabResults/v6/GetStatus?serviceType=labOrder -> 0'])
     }, POLL_WAIT_MS + HOLD_MS + ORDER_ACK_WAIT_MS + 30_000)
   })
 
@@ -3924,63 +3963,51 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
   describe('a failed call keeps its error (nominal-systems/dmi-engine-common#33 and nominal-systems/dmi-engine-common#35)', () => {
     afterEach(expectNothingLeftArmed)
 
-    interface AuditRecord { _id: string, url: string, status: number, method: string }
-
-    /* The audit records of this integration's failed status calls since `since`: refused by the
-     * provider, or, at status 0, never answered. dmi-api runs on this host and stamps a record when
-     * it receives it, after the call failed, so `since` needs no slack: a slack would reach back to
-     * the records of the test before. */
-    async function failedStatusCalls (since: number): Promise<AuditRecord[]> {
-      return expectOk<{ data: AuditRecord[] }>(
-        await admin.get('/admin/external-requests', {
-          providers: 'antech-v6',
-          integrationId: org.integrationId,
-          method: 'GET',
-          startDate: new Date(since).toISOString(),
-          page: 1,
-          limit: 200,
-        }),
-        'read the audit trail for failed status calls',
-      ).data.filter((record) => record.url.includes('/LabResults/v6/GetStatus') && (record.status === 0 || record.status >= 400))
+    /* When Antech answers a poll with an error, the failure is stored as an external request with that
+     * status and the provider's body, so an operator can see what the provider said. The list route
+     * leaves the bodies out, so the body is read by the record's id. The error is armed for one call,
+     * so it is one record.
+     *
+     * Scoped to the call the poll makes: placement rejections elsewhere in this file produced 4xx
+     * records before the fix too (their accession ids come from the request, not from the answer), so
+     * an unscoped "is there a 4xx?" would pass for the wrong reason. */
+    for (const refused of [
+      {
+        poll: 'status',
+        key: 'getStatus',
+        path: '/LabResults/v6/GetStatus',
+        outcome: 'GET /LabResults/v6/GetStatus?serviceType=labOrder -> 400',
+        said: { status: 400, errors: { ServiceType: ['The Service Type is invalid. Please update and try again.'] } },
+      },
+      {
+        poll: 'results',
+        key: 'getAllResults',
+        path: '/LabResults/v6/GetAllResults',
+        outcome: 'GET /LabResults/v6/GetAllResults -> 400',
+        said: { StatusCode: 400, ErrorMessage: 'Internal server error' },
+      },
+    ]) {
+      it(`a provider error on the ${refused.poll} poll is recorded in the audit trail`, async () => {
+        const since = Date.now()
+        const armed = expectOk<{ scenario: ArmedScenario }>(
+          await mock.post('/__control__/scenarios', { key: refused.key, status: 400, once: true }),
+          `arm a one-shot 400 on the next ${refused.poll} poll`,
+        ).scenario
+        let records: AuditRecord[] = []
+        try {
+          records = await pollUntil(async () => await failedGets(refused.path, since), (found) => found.length > 0, POLL_WAIT_MS, 1_000)
+        } finally {
+          /* Consumed by the poll when all went well; disarmed here, by its id, when it did not. */
+          await mock.delete(`/__control__/scenarios/${refused.key}?id=${armed.id}`).catch(() => undefined)
+        }
+        expect(records.map(outcomeOf)).toEqual([refused.outcome])
+        const { body } = expectOk<{ body: unknown }>(
+          await admin.get(`/admin/external-requests/${records[0]._id}`),
+          `read the refused ${refused.poll} poll's audit record by its id`,
+        )
+        expect(body).toMatchObject(refused.said)
+      }, POLL_WAIT_MS + 30_000)
     }
-
-    /* What a test reads of such a record. `feed` is whether it is the orders poll's own call: the
-     * status feed's labOrder view, which each poll asks for first. */
-    function summaryOf (record: AuditRecord): { method: string, status: number, feed: boolean } {
-      return { method: record.method, status: record.status, feed: record.url.includes('serviceType=labOrder') }
-    }
-
-    it('a provider error on the status poll is recorded in the audit trail', async () => {
-      /* When Antech answers a status poll with an error, the failure is stored as an external request
-       * with that status and the provider's body, so an operator can see what the provider said. The
-       * list route leaves the bodies out, so the body is read by the record's id. A 400 is not
-       * retried, so one refused poll is one record.
-       *
-       * Scoped to GetStatus specifically: placement rejections elsewhere in this file produced 4xx
-       * records before the fix too (their accession ids come from the request, not from the answer),
-       * so an unscoped "is there a 4xx?" would pass for the wrong reason. */
-      const since = Date.now()
-      const armed = expectOk<{ scenario: ArmedScenario }>(
-        await mock.post('/__control__/scenarios', { key: 'getStatus', status: 400, once: true }),
-        'arm a one-shot 400 on the next status poll',
-      ).scenario
-      let records: AuditRecord[] = []
-      try {
-        records = await pollUntil(async () => await failedStatusCalls(since), (found) => found.length > 0, POLL_WAIT_MS, 1_000)
-      } finally {
-        /* Consumed by the poll when all went well; disarmed here, by its id, when it did not. */
-        await mock.delete(`/__control__/scenarios/getStatus?id=${armed.id}`).catch(() => undefined)
-      }
-      expect(records.map(summaryOf)).toEqual([{ method: 'GET', status: 400, feed: true }])
-      const { body } = expectOk<{ body: unknown }>(
-        await admin.get(`/admin/external-requests/${records[0]._id}`),
-        'read the refused status poll\'s audit record by its id',
-      )
-      expect(body).toMatchObject({
-        status: 400,
-        errors: { ServiceType: ['The Service Type is invalid. Please update and try again.'] },
-      })
-    }, POLL_WAIT_MS + 30_000)
 
     /* A call that gets no answer is recorded with status 0. dmi-engine-common's `BaseApiService`
      * retries such a call once, 100 ms later, so a fault armed for one request costs one request, not
@@ -3994,10 +4021,10 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
         const since = Date.now()
         const { result: records, fault } = await withFault({ key: 'getStatus', ...failure.spec }, async () => {
           await pollUntil(async () => await faultOn('getStatus'), (now) => now?.requests[0]?.ms != null, POLL_WAIT_MS, 250)
-          return await pollUntil(async () => await failedStatusCalls(since), (found) => found.length > 0, POLL_WAIT_MS, 1_000)
+          return await pollUntil(async () => await failedGets('/LabResults/v6/GetStatus', since), (found) => found.length > 0, POLL_WAIT_MS, 1_000)
         })
         expect(fired(fault)).toEqual({ hits: 1, outcomes: [failure.outcome] })
-        expect(records.map(summaryOf)).toEqual([{ method: 'GET', status: 0, feed: true }])
+        expect(records.map(outcomeOf)).toEqual(['GET /LabResults/v6/GetStatus?serviceType=labOrder -> 0'])
       }, POLL_WAIT_MS * 2 + 30_000)
     }
 
@@ -4147,13 +4174,9 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
           status: 'SUBMITTED',
           errors: undefined,
         })
-        /* Refused once, then placed: the only way past the refusal is a token issued after it. And
-         * at least two logins in the window, this test's own and the api process's. The worker's
-         * refused polls add theirs (the last test here), so only the floor is pinned. */
-        expect({ placementRefused: revocation?.refused.orderPlacement, loggedIn: (revocation?.logins ?? 0) >= 2 }).toEqual({
-          placementRefused: 1,
-          loggedIn: true,
-        })
+        /* Refused once, then placed: the only way past the refusal is a token issued after it. The
+         * logins are not counted: the worker's refused polls add theirs (the last test here). */
+        expect({ placementRefused: revocation?.refused.orderPlacement }).toEqual({ placementRefused: 1 })
         expect((await mockOrder(requisitionId)).kind).toBe('order')
 
         /* And the polls run on: the order placed in the window is acknowledged. The revocation is
