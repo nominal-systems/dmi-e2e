@@ -3841,6 +3841,131 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       ])
     }, 60_000)
 
+    describe('a placement that outlasts dmi-api\'s wait for the engine (nominal-systems/dmi-api#365)', () => {
+      /* dmi-api waits ENGINE_RESPONSE_TIMEOUT for the engine's answer to an order (10 s here,
+       * src/env.ts) and then records the order ERROR; nothing stops the engine, whose call to Antech
+       * may still succeed. A `hold` on the order endpoint stages that: the mock records the order on
+       * arrival, as Antech would, and answers it later. The hold stays well inside the integration's
+       * own HTTP timeout (HTTP_TIMEOUT_MS), so its answer reaches the integration, and each test
+       * waits for that answer to go out before it disarms the fault, because disarming destroys a
+       * held connection
+       * (src/mock-faults). Each order is for a pet of its own name, which is how the test finds it
+       * at the mock and in dmi-api.
+       *
+       * The tripwire's order carries no requisitionId, the case the issue describes: the
+       * integration then mints the ClinicAccessionID, so dmi-api has no id the provider knows until
+       * the engine answers. Such an order is on the provider's labOrder feed from the moment it is
+       * recorded, and an orders poll that reads it before the placement's answer is back cannot
+       * match it to the dmi order, which has no id yet, and records it as an order of its own: two
+       * dmi orders for one provider order, whether or not dmi-api then times out (seen here with a
+       * 3 s hold). That race is not #365's, so the tripwire does not count the orders, and the
+       * twin's order carries a requisitionId, by which dmi-api matches the polled order to it. */
+      afterEach(expectNothingLeftArmed)
+
+      const engineTimeoutMs = Number(appEnv().ENGINE_RESPONSE_TIMEOUT)
+      /* Answered well before dmi-api gives up, and well after it has. */
+      const HOLD_UNDER_MS = 3_000
+      const HOLD_PAST_MS = engineTimeoutMs + 3_000
+
+      /* A placement for a pet named `name`, with no requisitionId unless `requisitionId` is set. */
+      function placementFor (name: string, options: { requisitionId?: boolean } = {}): Record<string, unknown> {
+        const payload = payloadFor([KIDNEY_PANEL_CODE], { patient: patientFor({ name }) })
+        if (options.requisitionId !== true) delete payload.requisitionId
+        return payload
+      }
+
+      /* Letters only, which the integration's name rule passes as they are. */
+      function petName (prefix: string): string {
+        return prefix + randomUUID().replace(/[^a-f]/g, '').slice(0, 8)
+      }
+
+      async function atAntechFor (name: string): Promise<MockOrder[]> {
+        return expectOk<{ orders: MockOrder[] }>(await mock.get('/__control__/orders'), 'list the mock orders')
+          .orders.filter((order) => order.petName === name)
+      }
+
+      async function dmiOrdersFor (name: string): Promise<Array<{ status: string, externalId: string | null }>> {
+        return expectOk<Array<{ status: string, externalId: string | null, patient?: { name?: string } }>>(
+          await org.api.get('/orders'),
+          'list the organization\'s orders',
+        )
+          .filter((order) => order.patient?.name === name)
+          .map((order) => ({ status: order.status, externalId: order.externalId ?? null }))
+      }
+
+      it('the hold past the engine timeout ends inside the integration\'s HTTP timeout, as the tripwire below needs', () => {
+        /* Checked here and not in the tripwire: an error thrown there would read as its defect still
+         * being there, and the tripwire would stay green whatever a fix did. */
+        if (!(HOLD_PAST_MS < HTTP_TIMEOUT_MS)) {
+          throw new Error(
+            `ENGINE_RESPONSE_TIMEOUT (${engineTimeoutMs} ms) leaves no room for a hold the integration outwaits: ` +
+              `the hold is ${HOLD_PAST_MS} ms and its HTTP timeout ${HTTP_TIMEOUT_MS} ms (HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS)`,
+          )
+        }
+      })
+
+      it('a placement held under the engine timeout is answered late and placed: SUBMITTED, with the id the provider has', async () => {
+        /* The positive twin of the tripwire below: the hold path is live, the held answer reaches the
+         * integration and dmi-api, and the order is found at both ends by its pet's name. */
+        const name = petName('Heldtwin')
+        const startedAt = Date.now()
+        const { result: response, fault } = await withFault(
+          { key: 'placeOrder', fault: 'hold', delayMs: HOLD_UNDER_MS },
+          async () => await org.api.post('/orders', placementFor(name, { requisitionId: true }), { autoSubmitOrder: true }),
+        )
+        const tookMs = Date.now() - startedAt
+
+        expect(fired(fault)).toEqual({ hits: 1, outcomes: ['answered'] })
+        const atAntech = await atAntechFor(name)
+        expect(atAntech.map((order) => order.kind)).toEqual(['order'])
+        expect({
+          httpStatus: response.status,
+          status: response.body?.status,
+          externalId: response.body?.externalId,
+          waitedForTheHold: tookMs >= HOLD_UNDER_MS,
+        }).toEqual({ httpStatus: 201, status: 'SUBMITTED', externalId: atAntech[0].clinicAccessionId, waitedForTheHold: true })
+        expect(await dmiOrdersFor(name)).toEqual([{ status: 'SUBMITTED', externalId: atAntech[0].clinicAccessionId }])
+      }, HOLD_UNDER_MS + 30_000)
+
+      tripwire('dmi-api#365', 'an order the provider created after dmi-api stopped waiting ends with the provider\'s id and SUBMITTED, never a bare ERROR', async () => {
+        /* EXPECTED (nominal-systems/dmi-api#365's acceptance criteria): an engine RPC that times out
+         * while the provider does create the order leaves dmi-api with the provider's order id on it
+         * and the order in a correct state, never a bare ERROR with no ids: every dmi order for it
+         * SUBMITTED, as the provider has it, with the provider's id. ACTUAL: dmi-api answers the
+         * placement 504 and records the order ERROR with no external id; the engine's late answer is
+         * discarded. The provider's order reaches dmi-api only through the orders poll, which cannot
+         * match it to an order with no id and records it as an order of its own (the race in this
+         * describe's comment), so dmi-api holds that one, SUBMITTED, beside the ERROR.
+         *
+         * Held for the engine timeout and 3 s, then answered; the test waits for the answer to go out
+         * before it disarms (disarming would destroy it), and then gives dmi-api a few polls to put
+         * things right. The test before this one is its positive twin. */
+        const name = petName('Heldtrip')
+        const { result: response } = await withFault(
+          { key: 'placeOrder', fault: 'hold', delayMs: HOLD_PAST_MS },
+          async () => {
+            const placed = await org.api.post('/orders', placementFor(name), { autoSubmitOrder: true })
+            console.log(`[antech-v6-scenario] placement held past the engine timeout -> HTTP ${placed.status}: ${placed.text.slice(0, 300)}`)
+            await pollUntil(
+              async () => await faultOn('placeOrder'),
+              (now) => now?.requests[0]?.outcome === 'answered',
+              HOLD_PAST_MS + 10_000,
+              250,
+            )
+            return placed
+          },
+        )
+        const atAntech = await atAntechFor(name)
+        expect(atAntech.map((order) => order.kind)).toEqual(['order'])
+        const provided = { status: 'SUBMITTED', externalId: atAntech[0].clinicAccessionId }
+        const correct = (orders: Array<{ status: string, externalId: string | null }>): boolean =>
+          orders.length > 0 && orders.every((order) => order.status === provided.status && order.externalId === provided.externalId)
+        const stored = await pollUntil(async () => await dmiOrdersFor(name), correct, NEGATIVE_WAIT_MS, 1_000)
+        console.log(`[antech-v6-scenario] dmi orders for the held placement (POST answered ${response.status}): ${JSON.stringify(stored)}`)
+        expect(stored).toEqual(stored.length > 0 ? stored.map(() => provided) : [provided])
+      }, HOLD_PAST_MS + NEGATIVE_WAIT_MS + 40_000)
+    })
+
     describe('a token Antech stops accepting (nominal-systems/dmi-engine-antech-v6-integration#95)', () => {
       /* The integration caches its token per user and clinic for 12 hours, in each engine process,
        * and `withAuthentication` is its recovery: a call refused with 401 logs in again, refreshes
@@ -4139,131 +4264,6 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
           refused: revocation?.refused,
         }).toEqual({ pollsRefused: true, oneOrTwoLogins: true, logins, refused: revocation?.refused })
       }, ORDER_ACK_WAIT_MS + NEGATIVE_WAIT_MS + POLL_WAIT_MS + COMPLETION_WAIT_MS * 2 + 30_000)
-    })
-
-    describe('a placement that outlasts dmi-api\'s wait for the engine (nominal-systems/dmi-api#365)', () => {
-      /* dmi-api waits ENGINE_RESPONSE_TIMEOUT for the engine's answer to an order (10 s here,
-       * src/env.ts) and then records the order ERROR; nothing stops the engine, whose call to Antech
-       * may still succeed. A `hold` on the order endpoint stages that: the mock records the order on
-       * arrival, as Antech would, and answers it later. The hold stays well inside the integration's
-       * own HTTP timeout (HTTP_TIMEOUT_MS), so its answer reaches the integration, and each test
-       * waits for that answer to go out before it disarms the fault, because disarming destroys a
-       * held connection
-       * (src/mock-faults). Each order is for a pet of its own name, which is how the test finds it
-       * at the mock and in dmi-api.
-       *
-       * The tripwire's order carries no requisitionId, the case the issue describes: the
-       * integration then mints the ClinicAccessionID, so dmi-api has no id the provider knows until
-       * the engine answers. Such an order is on the provider's labOrder feed from the moment it is
-       * recorded, and an orders poll that reads it before the placement's answer is back cannot
-       * match it to the dmi order, which has no id yet, and records it as an order of its own: two
-       * dmi orders for one provider order, whether or not dmi-api then times out (seen here with a
-       * 3 s hold). That race is not #365's, so the tripwire does not count the orders, and the
-       * twin's order carries a requisitionId, by which dmi-api matches the polled order to it. */
-      afterEach(expectNothingLeftArmed)
-
-      const engineTimeoutMs = Number(appEnv().ENGINE_RESPONSE_TIMEOUT)
-      /* Answered well before dmi-api gives up, and well after it has. */
-      const HOLD_UNDER_MS = 3_000
-      const HOLD_PAST_MS = engineTimeoutMs + 3_000
-
-      /* A placement for a pet named `name`, with no requisitionId unless `requisitionId` is set. */
-      function placementFor (name: string, options: { requisitionId?: boolean } = {}): Record<string, unknown> {
-        const payload = payloadFor([KIDNEY_PANEL_CODE], { patient: patientFor({ name }) })
-        if (options.requisitionId !== true) delete payload.requisitionId
-        return payload
-      }
-
-      /* Letters only, which the integration's name rule passes as they are. */
-      function petName (prefix: string): string {
-        return prefix + randomUUID().replace(/[^a-f]/g, '').slice(0, 8)
-      }
-
-      async function atAntechFor (name: string): Promise<MockOrder[]> {
-        return expectOk<{ orders: MockOrder[] }>(await mock.get('/__control__/orders'), 'list the mock orders')
-          .orders.filter((order) => order.petName === name)
-      }
-
-      async function dmiOrdersFor (name: string): Promise<Array<{ status: string, externalId: string | null }>> {
-        return expectOk<Array<{ status: string, externalId: string | null, patient?: { name?: string } }>>(
-          await org.api.get('/orders'),
-          'list the organization\'s orders',
-        )
-          .filter((order) => order.patient?.name === name)
-          .map((order) => ({ status: order.status, externalId: order.externalId ?? null }))
-      }
-
-      it('the hold past the engine timeout ends inside the integration\'s HTTP timeout, as the tripwire below needs', () => {
-        /* Checked here and not in the tripwire: an error thrown there would read as its defect still
-         * being there, and the tripwire would stay green whatever a fix did. */
-        if (!(HOLD_PAST_MS < HTTP_TIMEOUT_MS)) {
-          throw new Error(
-            `ENGINE_RESPONSE_TIMEOUT (${engineTimeoutMs} ms) leaves no room for a hold the integration outwaits: ` +
-              `the hold is ${HOLD_PAST_MS} ms and its HTTP timeout ${HTTP_TIMEOUT_MS} ms (HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS)`,
-          )
-        }
-      })
-
-      it('a placement held under the engine timeout is answered late and placed: SUBMITTED, with the id the provider has', async () => {
-        /* The positive twin of the tripwire below: the hold path is live, the held answer reaches the
-         * integration and dmi-api, and the order is found at both ends by its pet's name. */
-        const name = petName('Heldtwin')
-        const startedAt = Date.now()
-        const { result: response, fault } = await withFault(
-          { key: 'placeOrder', fault: 'hold', delayMs: HOLD_UNDER_MS },
-          async () => await org.api.post('/orders', placementFor(name, { requisitionId: true }), { autoSubmitOrder: true }),
-        )
-        const tookMs = Date.now() - startedAt
-
-        expect(fired(fault)).toEqual({ hits: 1, outcomes: ['answered'] })
-        const atAntech = await atAntechFor(name)
-        expect(atAntech.map((order) => order.kind)).toEqual(['order'])
-        expect({
-          httpStatus: response.status,
-          status: response.body?.status,
-          externalId: response.body?.externalId,
-          waitedForTheHold: tookMs >= HOLD_UNDER_MS,
-        }).toEqual({ httpStatus: 201, status: 'SUBMITTED', externalId: atAntech[0].clinicAccessionId, waitedForTheHold: true })
-        expect(await dmiOrdersFor(name)).toEqual([{ status: 'SUBMITTED', externalId: atAntech[0].clinicAccessionId }])
-      }, HOLD_UNDER_MS + 30_000)
-
-      tripwire('dmi-api#365', 'an order the provider created after dmi-api stopped waiting ends with the provider\'s id and SUBMITTED, never a bare ERROR', async () => {
-        /* EXPECTED (nominal-systems/dmi-api#365's acceptance criteria): an engine RPC that times out
-         * while the provider does create the order leaves dmi-api with the provider's order id on it
-         * and the order in a correct state, never a bare ERROR with no ids: every dmi order for it
-         * SUBMITTED, as the provider has it, with the provider's id. ACTUAL: dmi-api answers the
-         * placement 504 and records the order ERROR with no external id; the engine's late answer is
-         * discarded. The provider's order reaches dmi-api only through the orders poll, which cannot
-         * match it to an order with no id and records it as an order of its own (the race in this
-         * describe's comment), so dmi-api holds that one, SUBMITTED, beside the ERROR.
-         *
-         * Held for the engine timeout and 3 s, then answered; the test waits for the answer to go out
-         * before it disarms (disarming would destroy it), and then gives dmi-api a few polls to put
-         * things right. The test before this one is its positive twin. */
-        const name = petName('Heldtrip')
-        const { result: response } = await withFault(
-          { key: 'placeOrder', fault: 'hold', delayMs: HOLD_PAST_MS },
-          async () => {
-            const placed = await org.api.post('/orders', placementFor(name), { autoSubmitOrder: true })
-            console.log(`[antech-v6-scenario] placement held past the engine timeout -> HTTP ${placed.status}: ${placed.text.slice(0, 300)}`)
-            await pollUntil(
-              async () => await faultOn('placeOrder'),
-              (now) => now?.requests[0]?.outcome === 'answered',
-              HOLD_PAST_MS + 10_000,
-              250,
-            )
-            return placed
-          },
-        )
-        const atAntech = await atAntechFor(name)
-        expect(atAntech.map((order) => order.kind)).toEqual(['order'])
-        const provided = { status: 'SUBMITTED', externalId: atAntech[0].clinicAccessionId }
-        const correct = (orders: Array<{ status: string, externalId: string | null }>): boolean =>
-          orders.length > 0 && orders.every((order) => order.status === provided.status && order.externalId === provided.externalId)
-        const stored = await pollUntil(async () => await dmiOrdersFor(name), correct, NEGATIVE_WAIT_MS, 1_000)
-        console.log(`[antech-v6-scenario] dmi orders for the held placement (POST answered ${response.status}): ${JSON.stringify(stored)}`)
-        expect(stored).toEqual(stored.length > 0 ? stored.map(() => provided) : [provided])
-      }, HOLD_PAST_MS + NEGATIVE_WAIT_MS + 40_000)
     })
   })
 
