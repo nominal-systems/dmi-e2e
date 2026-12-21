@@ -577,6 +577,34 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
     return { hits: fault.hits, outcomes: fault.requests.map((request) => request.outcome) }
   }
 
+  interface AuditRecord { _id: string, url: string, status: number, method: string }
+
+  /* The audit records of this integration's GETs of `path` that failed since `since`: refused by the
+   * provider, or, at status 0, never answered. dmi-api runs on this host and stamps a record when it
+   * receives it, after the call failed, so `since` needs no slack: a slack would reach back to the
+   * records of the test before. */
+  async function failedGets (path: string, since: number): Promise<AuditRecord[]> {
+    return expectOk<{ data: AuditRecord[] }>(
+      await admin.get('/admin/external-requests', {
+        providers: 'antech-v6',
+        integrationId: org.integrationId,
+        method: 'GET',
+        startDate: new Date(since).toISOString(),
+        page: 1,
+        limit: 200,
+      }),
+      `read the audit trail for failed calls to ${path}`,
+    ).data.filter((record) => new URL(record.url).pathname === path && (record.status === 0 || record.status >= 400))
+  }
+
+  /* Such a record as `GET <path> -> <status>`, with the status feed's serviceType: `labOrder` is the
+   * orders poll's own call, which each poll makes first. */
+  function outcomeOf (record: AuditRecord): string {
+    const { pathname, searchParams } = new URL(record.url)
+    const serviceType = searchParams.get('serviceType')
+    return `${record.method} ${pathname}${serviceType == null ? '' : `?serviceType=${serviceType}`} -> ${record.status}`
+  }
+
   /* Whatever is still armed at the mock is cleared, and then named as a failure. Run after each test
    * that arms something: a test that failed or timed out before its own cleanup ran would otherwise
    * leave the next test a refused token or a one-shot answer, and the red would land in the wrong
@@ -1375,7 +1403,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
   describe('the access token is cached across polls (dmi-engine-antech-v6-integration#69)', () => {
     /* The integration caches its access token per user and clinic, in each engine process, for 12
      * hours, and logs in again only when a call is refused with a 401: the re-login is pinned in the
-     * revocation describe below, at placement. Before #69 it logged in before every request, so each
+     * revocation describe below, at placement and on the polls. Before #69 it logged in before every request, so each
      * orders poll and each results poll cost a login of their own. The revocation tests below lean on
      * the cache too, since their polls are refused only while they hold a token from before the
      * arming, but a red there reads as a revocation that did not take; this one names the logins. The
@@ -1662,7 +1690,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       expect(received.orderCodes).toEqual([referenceLabCode])
     }, 60_000)
 
-    it('the engine logs the pre-order by its ClinicAccessionID, and its access token is in no log line but the shared HTTP layer\'s', async () => {
+    it('the engine logs the pre-order by its ClinicAccessionID, and its access token is in no log line', async () => {
       /* The integration used to log each pre-order as `Antech V6 pre-order placed. Finalize it at:
        * <submissionUri>`, and the link ends in the token the placement login returned, so every
        * pre-order put a live Antech credential in the engine's log. Asked for in the review of
@@ -1696,18 +1724,19 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       expect({ preOrderLines: lines.filter(placed).length }).toEqual({ preOrderLines: 1 })
       expect(masked(lines.find(placed) ?? '')).toMatch(new RegExp(`Antech V6 pre-order placed\\. ClinicAccessionID=${draftRequisitionId}$`))
 
-      /* The two kinds of line the shared HTTP layer from dmi-engine-common prints the token in, under
-       * HTTP_DEBUG, which this harness sets on the engine: a request's `accessToken` header, on a line
-       * of its own, and the interceptor's line for a test-guide request, which carries it in the
-       * query. Masking those is https://github.com/nominal-systems/dmi-engine-common/pull/32; once the
-       * engine has it, these match nothing and can go. */
-      const sharedHttpLayer = (line: string): boolean =>
-        [`"accessToken": "${token}"`, `"accessToken": "${token}",`].includes(plain(line).trim()) ||
-        (plain(line).includes('[AntechV6ApiInterceptor] GET ') && plain(line).includes(`/Tests/v6?accesstoken=${token}&`))
+      /* THE POINT OF THIS TEST: no line of the engine's log carries the token, whether it prints the
+       * pre-order's link, the token on its own, or the link encoded. */
+      expect(lines.filter((line) => line.includes(token)).map(masked)).toEqual([])
 
-      /* THE POINT OF THIS TEST: no other line of the engine's log carries the token, whether it prints
-       * the pre-order's link, the token on its own, or the link encoded. */
-      expect(lines.filter((line) => line.includes(token) && !sharedHttpLayer(line)).map(masked)).toEqual([])
+      /* And the lines that would are there, with the credential masked. dmi-engine-common's HTTP layer
+       * prints two kinds under HTTP_DEBUG, which this harness sets on the engine: a request's
+       * `accessToken` header, and the interceptor's line for a test-guide request, which carries the
+       * token in the query. It masks both since 1.8.0 (nominal-systems/dmi-engine-common#32). Without
+       * them the check above would pass on an engine that logs none of its requests. */
+      expect({
+        maskedHeader: lines.some((line) => /^"accessToken": "\*\*\*",?$/.test(plain(line).trim())),
+        maskedQuery: lines.some((line) => plain(line).includes('[AntechV6ApiInterceptor] GET ') && plain(line).includes('/Tests/v6?accesstoken=***&')),
+      }).toEqual({ maskedHeader: true, maskedQuery: true })
     }, 60_000)
 
     it('the draft is invisible to the status feeds and has no TRF, and dmi keeps it WAITING_FOR_INPUT', async () => {
@@ -3502,18 +3531,14 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
   describe('a Retry-After from Antech is honoured (nominal-systems/dmi-engine-common#27)', () => {
     /* dmi-engine-common's `BaseApiService.get` retries a GET once when it fails with a 5xx, a 429 or
      * no response: after 100 ms by default, or after the response's `Retry-After` when it carries
-     * one (capped at 60 s). That is #27, released in dmi-engine-common 1.7.0, the version dmi-engine's
-     * lockfile resolves. Whether Antech ever sends the header is not known; the mock sends it when a
-     * scenario asks (its header).
+     * one (capped at 60 s). That is #27, released in dmi-engine-common 1.7.0. Whether Antech ever
+     * sends the header is not known; the mock sends it when a scenario asks (its header).
      *
-     * WHICH ENDPOINT. The retry decides its delay from the error it is handed, and on 1.7.0 the
-     * logging interceptor runs the integration's accession-id extractor on the error body first. On
-     * GetStatus and GetAllResults that extractor dereferences success-only keys, throws, and the
-     * TypeError replaces the provider's error: it has no response, so no header, and the retry runs
-     * after 100 ms whatever the provider said (the status-poll audit tripwire below is the same
-     * throw). The TRF's extractor reads the URL alone, so its error reaches the retry whole. And the
-     * TRF is fetched inside the orders poll, once per reference-lab order, which gives a call this
-     * test can single out: a promoted draft's. */
+     * WHICH ENDPOINT. The TRF is fetched inside the orders poll, once per reference-lab order, which
+     * gives a call this test can single out: a promoted draft's. Before dmi-engine-common 1.8.0 it
+     * also had to be a call whose error reached the retry whole. On GetStatus and GetAllResults the
+     * header was lost with the error (see "a failed call keeps its error" below), and the retry ran
+     * after 100 ms whatever Antech had said. */
     afterEach(expectNothingLeftArmed)
 
     const RETRY_AFTER_SECONDS = 2
@@ -3622,10 +3647,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
      * answered, and an order placed meanwhile is delivered and acknowledged. Without the timeout
      * nothing gives up: the held answer goes out at the end of the hold (`answered`), and the
      * poll carries on from there. A single held attempt therefore does not fail the poll, only the
-     * request; holding the retry too would fail the poll and double the time this costs. Nothing
-     * records the timed-out request but the mock: with dmi-engine-common 1.7.0 the logging
-     * interceptor reads `err.response.data` on an error that has no response and throws before it
-     * records anything (nominal-systems/dmi-engine-common#33 records it, with status 0).
+     * request; holding the retry too would fail the poll and double the time this costs.
      *
      * The hold is the timeout and 2 s, as short as lets the timeout win with room to spare, and this
      * test is what it costs the loop. */
@@ -3639,6 +3661,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       })
       const requisitionId = payload.requisitionId as string
       const since = await lastLoggedSeq()
+      const startedAt = Date.now()
 
       const { fault } = await withFault({ key: 'getStatus', fault: 'hold', delayMs: HOLD_MS }, async () => {
         /* The next status call is the orders poll's first, the labOrder feed: nothing else asks for
@@ -3688,7 +3711,17 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       const askedAgainMs = Date.parse(next.at) - gaveUpAt
       console.log(`[antech-v6-scenario] held status poll given up on after ${held.ms} ms, asked again ${askedAgainMs} ms later`)
       expect({ askedAgainMs, withinASecond: askedAgainMs >= 0 && askedAgainMs <= 1_000 }).toEqual({ askedAgainMs, withinASecond: true })
-    }, POLL_WAIT_MS + HOLD_MS + ORDER_ACK_WAIT_MS + 30_000)
+
+      /* And the call that timed out is in the audit trail, at status 0: Antech never answered it
+       * (nominal-systems/dmi-engine-common#33; "a failed call keeps its error" below). */
+      const recorded = await pollUntil(
+        async () => await failedGets('/LabResults/v6/GetStatus', startedAt),
+        (found) => found.length > 0,
+        STATUS_APPLIED_WAIT_MS,
+        500,
+      )
+      expect(recorded.map(outcomeOf)).toEqual(['GET /LabResults/v6/GetStatus?serviceType=labOrder -> 0'])
+    }, POLL_WAIT_MS + HOLD_MS + ORDER_ACK_WAIT_MS + STATUS_APPLIED_WAIT_MS + 30_000)
   })
 
   /* ---- tripwires ----
@@ -3733,57 +3766,6 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
         body: '',
       })
     })
-
-    tripwire('dmi-engine-common#29', 'a provider error on the status poll is recorded in the audit trail', async () => {
-      /* EXPECTED: when Antech answers a status poll with an error, the failure is stored as an
-       * external request with that status, so an operator can see what the provider said. ACTUAL:
-       * no record appears at all.
-       *
-       * The logging interceptor's rejection path calls its response handler with no filter and no
-       * guard, and the handler dereferences `body.LabOrders` / `body.LabResults` — keys an error
-       * body does not have. It throws a TypeError before emitting anything, so the provider's own
-       * explanation is discarded and the audit record is never written. The success path is safe
-       * because the endpoint always returns both keys. The shared interceptor owns the rejection
-       * path: nominal-systems/dmi-engine-common#33 fixed it on that repo's `main`, and
-       * nominal-systems/dmi-engine-common#29 stays open until dmi-engine runs a release with the
-       * fix. This test fires then.
-       *
-       * Scoped to GetStatus specifically: placement rejections elsewhere in this file DO produce
-       * 4xx audit records (their accession-id extraction is guarded), so an unscoped "is there a
-       * 4xx?" would pass for the wrong reason. */
-      const before = expectOk<{ data: Array<{ url: string, status: number }> }>(
-        await admin.get('/admin/external-requests', {
-          providers: 'antech-v6',
-          integrationId: org.integrationId,
-          page: 1,
-          limit: 200,
-        }),
-        'read the audit trail before injecting a status-poll failure',
-      ).data.filter((record) => record.url.includes('/LabResults/v6/GetStatus') && record.status >= 400)
-      expect(before).toHaveLength(0)
-
-      expectOk(
-        await mock.post('/__control__/scenarios', { key: 'getStatus', status: 400, once: true }),
-        'arm a one-shot 400 on the next status poll',
-      )
-
-      const records = await pollUntil(
-        async () =>
-          expectOk<{ data: Array<{ url: string, status: number }> }>(
-            await admin.get('/admin/external-requests', {
-              providers: 'antech-v6',
-              integrationId: org.integrationId,
-              page: 1,
-              limit: 200,
-            }),
-            'read the audit trail after injecting a status-poll failure',
-          ).data.filter((record) => record.url.includes('/LabResults/v6/GetStatus') && record.status >= 400),
-        (data) => data.length > 0,
-        NEGATIVE_WAIT_MS,
-        1_000,
-      )
-      expect(records.length).toBeGreaterThan(0)
-    }, NEGATIVE_WAIT_MS + 60_000)
 
     tripwire('dmi-engine-antech-v6-integration#88', 'an order for a patient with no species OR breed mapping is still placeable', async () => {
       /* EXPECTED: a patient whose species and breed both fail dmi-api's ref mapping still produces
@@ -3840,306 +3822,6 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
         `Invalid BreedId ${DEFAULT_PET_BREED}`,
       ])
     }, 60_000)
-
-    describe('a token Antech stops accepting (nominal-systems/dmi-engine-antech-v6-integration#95)', () => {
-      /* The integration caches its token per user and clinic for 12 hours, in each engine process,
-       * and `withAuthentication` is its recovery: a call refused with 401 logs in again, refreshes
-       * the cache and is retried once. The mock's revocation (its header, load-bearing detail 10)
-       * stages a vendor that stops accepting the tokens it has issued while its login keeps working,
-       * as Wisdom Panel did on 2026-11-23. The first two tests prove the revocation reaches the
-       * integration's calls and that the recovery runs where a 401 reaches it, and does not where
-       * the refusal is a 5xx; the tripwire after them is the polls, where the 401 does not reach it.
-       *
-       * Each test arms the revocation for as long as it needs it and disarms it in a `finally`, by
-       * the id its arming answered with, so a `finally` that runs late cannot disarm the next test's;
-       * and this describe checks after each test that nothing is left armed, clearing whatever is.
-       * Disarming makes the revoked tokens good again, so the polls recover whatever the integration
-       * did; the tests that follow would otherwise find an engine holding a dead token for 12 hours. */
-      afterEach(expectNothingLeftArmed)
-
-      /* Whether the worker's polls met a 401 revocation: both feeds refused, or one once a new login
-       * came after it. The two polls share the worker's cached token, so an integration that logs in
-       * again on a refused poll can cache the new token before the other poll reads it, and spare
-       * that poll its refusal. Without a login, both must be refused. */
-      function pollsRefused (now: Revocation | null): boolean {
-        const feeds = [now?.refused.getStatusLabOrder ?? 0, now?.refused.getAllResults ?? 0].filter((refusals) => refusals >= 1).length
-        return feeds === 2 || (feeds === 1 && (now?.logins ?? 0) >= 1)
-      }
-
-      /* Before a revocation, both engine processes must hold a token it will refuse, as they do
-       * after any earlier test: the worker once it has answered a poll of each feed, the api
-       * process after a placement, which also caches the test guide's point-of-care codes (for an
-       * hour). Done here so that the tests do not depend on the ones before them. Run on its own, a
-       * test would otherwise arm the revocation before the worker's first login, which then falls
-       * after it and is accepted; or place its order with a fresh login, past the revocation; or
-       * read the test guide with the refused token, whose 404 the integration takes for a missing
-       * guide, so that the order goes to the pre-order endpoint instead. */
-      async function warmPlacementPath (before: string): Promise<void> {
-        const warm = expectOk<{ status: string }>(
-          await org.api.post('/orders', payloadFor([KIDNEY_PANEL_CODE]), { autoSubmitOrder: true }),
-          `place an order before ${before}`,
-        )
-        expect(warm.status).toBe('SUBMITTED')
-        const polled = await pollUntil(
-          async () =>
-            expectOk<{ getStatusLabOrder: number, getAllResults: number }>(
-              await mock.get('/__control__/calls'),
-              'read the mock call counters',
-            ),
-          (calls) => calls.getStatusLabOrder >= 1 && calls.getAllResults >= 1,
-          ORDER_ACK_WAIT_MS,
-          500,
-        )
-        expect({ ordersPolled: polled.getStatusLabOrder >= 1, resultsPolled: polled.getAllResults >= 1 }).toEqual({
-          ordersPolled: true,
-          resultsPolled: true,
-        })
-      }
-
-      it('a revocation refuses the tokens issued before it and accepts those issued after: the polls are refused, a placement logs in again and goes through, and disarmed the polls resume', async () => {
-        await warmPlacementPath('the revocation')
-        /* A token of this test's own, issued before the revocation. */
-        const oldToken = await mintToken()
-        const payload = payloadFor([KIDNEY_PANEL_CODE], {
-          requisitionId: `hrn-v6-revoked-placement-${randomUUID().slice(0, 8)}`,
-        })
-        const requisitionId = payload.requisitionId as string
-
-        let revocation: Revocation | null = null
-        let polls: Revocation | null = null
-        let oldAnswer: { status: number, body: any } = { status: 0, body: null }
-        let newAnswer: { status: number, body: any } = { status: 0, body: null }
-        let placed: ApiResponse | undefined
-        const armed = await armRevocation()
-        try {
-          /* At least the worker's, the api process's and this test's. */
-          expect(armed.revokedTokens).toBeGreaterThanOrEqual(3)
-
-          /* A disarm naming another arming's id leaves this one armed: what keeps a cleanup that runs
-           * late from disarming a later test's revocation. */
-          const byAnotherId = expectOk<{ cleared: boolean, revocation: Revocation | null }>(
-            await mock.delete(`/__control__/revocation?id=${armed.id + 1}`),
-            'disarm the revocation by an id it does not have',
-          )
-          const stillArmed = await revocationNow()
-          expect({ byAnotherId, stillArmed: stillArmed?.id }).toEqual({
-            byAnotherId: { cleared: false, revocation: null },
-            stillArmed: armed.id,
-          })
-
-          /* The worker's next ticks meet it on the feeds the polls read. */
-          polls = await pollUntil(revocationNow, pollsRefused, POLL_WAIT_MS, 500)
-
-          /* The old token is refused, in the envelope the mock answers a token it does not take
-           * with; a token from a login made now is accepted. */
-          oldAnswer = await labOrderFeedWith(oldToken)
-          newAnswer = await labOrderFeedWith(await mintToken())
-
-          /* A placement: the api process's cached token is refused with a 401 that reaches the
-           * integration whole (the placement's accession-id extractor reads the request, not the
-           * error body), so `withAuthentication` logs in again and the order goes through. */
-          placed = await org.api.post('/orders', payload, { autoSubmitOrder: true })
-          revocation = await disarmRevocation(armed.id)
-        } finally {
-          await disarmRevocation(armed.id)
-        }
-
-        expect({ pollsRefused: pollsRefused(polls), refused: polls?.refused, logins: polls?.logins }).toEqual({
-          pollsRefused: true,
-          refused: polls?.refused,
-          logins: polls?.logins,
-        })
-        expect(oldAnswer).toEqual({
-          status: 401,
-          body: {
-            type: 'https://www.rfc-editor.org/rfc/rfc9110.html#status.401',
-            message: 'Access token is invalid.',
-            status: 401,
-            errorDetails: {},
-            isSuccess: false,
-            requestId: expect.any(String),
-          },
-        })
-        expect({ status: newAnswer.status, keys: Object.keys(newAnswer.body ?? {}).sort() }).toEqual({
-          status: 200,
-          keys: ['LabOrders', 'LabResults'],
-        })
-
-        expect({ httpStatus: placed?.status, status: placed?.body?.status, errors: placed?.body?.errors }).toEqual({
-          httpStatus: 201,
-          status: 'SUBMITTED',
-          errors: undefined,
-        })
-        /* Refused once, then placed: the only way past the refusal is a token issued after it. And
-         * at least two logins in the window, this test's own and the api process's. */
-        expect({ placementRefused: revocation?.refused.orderPlacement, loggedIn: (revocation?.logins ?? 0) >= 2 }).toEqual({
-          placementRefused: 1,
-          loggedIn: true,
-        })
-        expect((await mockOrder(requisitionId)).kind).toBe('order')
-
-        /* Disarmed, the polls run again: the order placed in the window is acknowledged. */
-        await waitForOrderAck(requisitionId)
-      }, POLL_WAIT_MS + ORDER_ACK_WAIT_MS + 30_000)
-
-      it('a revocation answered 500 is not taken for a stale token: nothing logs in again, and the placement fails with the provider\'s wording', async () => {
-        /* The status is the revocation's parameter. `withAuthentication` logs in again on a 401 only,
-         * which is what keeps a provider outage answered 5xx from doubling into a login per call
-         * (the same guard nominal-systems/dmi-engine-wisdom-panel-integration#53 asks for). On the
-         * polls a 5xx is retried once, 100 ms later, and the poll fails; at placement, which is not
-         * retried, the provider's wording reaches the operator. */
-        await warmPlacementPath('the 500 revocation')
-        const payload = payloadFor([KIDNEY_PANEL_CODE], {
-          requisitionId: `hrn-v6-revoked-500-${randomUUID().slice(0, 8)}`,
-        })
-        const requisitionId = payload.requisitionId as string
-
-        let revocation: Revocation | null = null
-        let placed: ApiResponse | undefined
-        const armed = await armRevocation(500)
-        try {
-          placed = await org.api.post('/orders', payload, { autoSubmitOrder: true })
-          console.log(
-            `[antech-v6-scenario] placement under a 500 revocation -> HTTP ${placed.status}: ${placed.text.slice(0, 300)}`,
-          )
-          /* And the polls meet it too, so that "no login" covers them as well. */
-          await pollUntil(
-            revocationNow,
-            (now) => (now?.refused.getStatusLabOrder ?? 0) >= 1 && (now?.refused.getAllResults ?? 0) >= 1,
-            POLL_WAIT_MS,
-            500,
-          )
-          revocation = await disarmRevocation(armed.id)
-        } finally {
-          await disarmRevocation(armed.id)
-        }
-
-        expect({ ok: placed?.ok, errors: placed?.body?.errors }).toEqual({
-          ok: false,
-          errors: [failedPost('/LabOrders/v6/Order'), 'Access token is invalid.'],
-        })
-        expect({
-          status: revocation?.status,
-          placementRefused: revocation?.refused.orderPlacement,
-          labOrderFeedRefused: (revocation?.refused.getStatusLabOrder ?? 0) >= 1,
-          resultsFeedRefused: (revocation?.refused.getAllResults ?? 0) >= 1,
-          logins: revocation?.logins,
-        }).toEqual({ status: 500, placementRefused: 1, labOrderFeedRefused: true, resultsFeedRefused: true, logins: 0 })
-        /* The provider never took the order. */
-        expect((await mock.get(`/__control__/orders/${encodeURIComponent(requisitionId)}`)).status).toBe(404)
-      }, POLL_WAIT_MS + 30_000)
-
-      tripwire('dmi-engine-antech-v6-integration#95', 'the integration logs in again when Antech stops accepting its token, and both polls deliver again', async () => {
-        /* EXPECTED: when Antech refuses the cached token with a 401, the next orders poll and the
-         * next results poll recover as a placement does: each refused poll logs in again, the new
-         * token is cached, and the records waiting on each feed are delivered — a draft the clinic
-         * completed reaches dmi-api as SUBMITTED, and a result as a FINAL report. ACTUAL: no poll
-         * logs in again, and nothing is delivered for as long as the token stays refused (up to the
-         * cache's 12 hours).
-         *
-         * HOW MANY LOGINS: one or two, one per refused poll. The orders and the results poll are two
-         * Bull queues whose repeat jobs fall on the same instants (Bull 4 schedules an `every` job at
-         * the next multiple of the interval since the epoch), so both read the cached token before
-         * either has replaced it, both are refused, and each logs in: two logins in the same second,
-         * one per poll, measured against dmi-engine-common `main`, where the polls do recover. That
-         * is the recovery working, not the defect. Should one poll's new token be cached before the
-         * other poll reads one, only the first is refused, and there is one login: so a refused poll
-         * is asked for, not both (`pollsRefused`). What the upper bound still catches is a token
-         * that is not cached: a login on every tick. So the test watches two more orders polls after
-         * both deliveries, which would bring such an integration to at least four. Nothing else logs
-         * in while the revocation is armed here: this test places its two orders before arming it,
-         * so the api process makes no call in the window, and the scenario logs in to the mock
-         * itself only in the tests above.
-         *
-         * WHY: on the polls the 401 never reaches `withAuthentication`. With the dmi-engine-common
-         * that dmi-engine resolves (1.7.0), the logging interceptor hands the error body to the
-         * integration's `extractAccessionIds`, which dereferences `body.LabOrders` /
-         * `body.LabResults` on GetStatus and calls `body.map` on GetAllResults; on an error body
-         * that throws a TypeError, which has no response, so `BaseApiService` retries it as a
-         * network failure and then throws a 500, and `isUnauthorized` sees 500. The first test above
-         * is the positive twin: the same revocation, a 401 that reaches the recovery at placement,
-         * and a login. Filed as nominal-systems/dmi-engine-antech-v6-integration#95; its fix is
-         * expected from a dmi-engine-common release carrying nominal-systems/dmi-engine-common#33,
-         * which passes the provider's error through, so this should flip with the dmi-engine
-         * lockfile bump to it.
-         *
-         * Two records wait for the recovery, one per feed, so a recovery of one poll alone is not
-         * enough: a draft placed before the revocation and completed after it (the orders channel,
-         * which is the only one that can move it to SUBMITTED), and an order acknowledged before it
-         * whose result is seeded after it (the results channel, the only one that writes a report
-         * FINAL). */
-        const resultOrder = await placeAcknowledgedOrder('revoked token result')
-        const draftPayload = payloadFor([referenceLabCode], {
-          requisitionId: `hrn-v6-revoked-token-draft-${randomUUID().slice(0, 8)}`,
-        })
-        const draftRequisitionId = draftPayload.requisitionId as string
-        const draft = expectOk<{ id: string, status: string }>(
-          await org.api.post('/orders', draftPayload, { autoSubmitOrder: true }),
-          'place the reference-lab draft for the orders feed',
-        )
-        expect(draft.status).toBe('WAITING_FOR_INPUT')
-
-        let revocation: Revocation | null = null
-        let draftStatus: unknown
-        let reportStatus: unknown
-        const armed = await armRevocation()
-        try {
-          expectOk(
-            await mock.post(`/__control__/orders/${encodeURIComponent(draftRequisitionId)}/promote`, {}),
-            'complete the draft at the provider',
-          )
-          expectOk(
-            await mock.post(`/__control__/orders/${encodeURIComponent(resultOrder.requisitionId)}/results`, {
-              unitCodeResults: [{ orderCode: KIDNEY_PANEL_CODE, testCodeResults: KIDNEY_PANEL }],
-              pendingTestCount: 0,
-              totalTestCount: 1,
-            }),
-            'seed the result for the results feed',
-          )
-
-          const relogin = await pollUntil(revocationNow, (now) => (now?.logins ?? 0) >= 1, NEGATIVE_WAIT_MS, 1_000)
-          expect({ loggedInAgain: (relogin?.logins ?? 0) >= 1, refused: relogin?.refused }).toEqual({
-            loggedInAgain: true,
-            refused: relogin?.refused,
-          })
-
-          draftStatus = (
-            await pollUntil(
-              async () => await org.api.get(`/orders/${draft.id}`),
-              (response) => response.body?.status === 'SUBMITTED',
-              COMPLETION_WAIT_MS,
-              1_000,
-            )
-          ).body?.status
-          reportStatus = (
-            await pollUntil(
-              async () => await org.api.get(`/orders/${resultOrder.orderId}/report`),
-              (response) => response.body?.status === 'FINAL',
-              COMPLETION_WAIT_MS,
-              1_000,
-            )
-          ).body?.status
-          /* Two more orders polls answered, with the revocation still armed. */
-          const ordersPolls = async (): Promise<number> =>
-            expectOk<{ getStatusLabOrder: number }>(await mock.get('/__control__/calls'), 'read the mock call counters')
-              .getStatusLabOrder
-          const pollsAfter = await ordersPolls()
-          await pollUntil(ordersPolls, (polls) => polls >= pollsAfter + 2, POLL_WAIT_MS, 500)
-          revocation = await disarmRevocation(armed.id)
-        } finally {
-          await disarmRevocation(armed.id)
-        }
-
-        expect({ draft: draftStatus, report: reportStatus }).toEqual({ draft: 'SUBMITTED', report: 'FINAL' })
-        const logins = revocation?.logins ?? 0
-        expect({
-          pollsRefused: pollsRefused(revocation),
-          oneOrTwoLogins: logins >= 1 && logins <= 2,
-          logins,
-          refused: revocation?.refused,
-        }).toEqual({ pollsRefused: true, oneOrTwoLogins: true, logins, refused: revocation?.refused })
-      }, ORDER_ACK_WAIT_MS + NEGATIVE_WAIT_MS + POLL_WAIT_MS + COMPLETION_WAIT_MS * 2 + 30_000)
-    })
 
     describe('a placement that outlasts dmi-api\'s wait for the engine (nominal-systems/dmi-api#365)', () => {
       /* dmi-api waits ENGINE_RESPONSE_TIMEOUT for the engine's answer to an order (10 s here,
@@ -4264,6 +3946,394 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
         console.log(`[antech-v6-scenario] dmi orders for the held placement (POST answered ${response.status}): ${JSON.stringify(stored)}`)
         expect(stored).toEqual(stored.length > 0 ? stored.map(() => provided) : [provided])
       }, HOLD_PAST_MS + NEGATIVE_WAIT_MS + 40_000)
+    })
+  })
+
+  /* ---- a failed call keeps its error ----
+   *
+   * Regression guards for nominal-systems/dmi-engine-common#33 and
+   * nominal-systems/dmi-engine-common#35, which dmi-engine runs since it took dmi-engine-common
+   * 1.8.0. Before them, the logging interceptor handed the body of a failed call to
+   * the integration's `extractAccessionIds`, which reads keys only a success has on the two calls
+   * the polls make (`body.LabOrders` on GetStatus, `body.map` on GetAllResults). It threw a
+   * TypeError, and that replaced the provider's error for everything behind the interceptor: no
+   * audit record was written, and the poll saw a 500 whatever Antech had answered. A call that got
+   * no answer at all (its connection reset, or its body never finished) was lost the same way, on
+   * every endpoint: the interceptor read `err.response.data` on an error that has no response. */
+  describe('a failed call keeps its error (nominal-systems/dmi-engine-common#33 and nominal-systems/dmi-engine-common#35)', () => {
+    afterEach(expectNothingLeftArmed)
+
+    /* When Antech answers a poll with an error, the failure is stored as an external request with that
+     * status and the provider's body, so an operator can see what the provider said. The list route
+     * leaves the bodies out, so the body is read by the record's id. The error is armed for one call,
+     * so it is one record.
+     *
+     * Scoped to the call the poll makes: placement rejections elsewhere in this file produced 4xx
+     * records before the fix too (their accession ids come from the request, not from the answer), so
+     * an unscoped "is there a 4xx?" would pass for the wrong reason. */
+    for (const refused of [
+      {
+        poll: 'status',
+        key: 'getStatus',
+        path: '/LabResults/v6/GetStatus',
+        outcome: 'GET /LabResults/v6/GetStatus?serviceType=labOrder -> 400',
+        said: { status: 400, errors: { ServiceType: ['The Service Type is invalid. Please update and try again.'] } },
+      },
+      {
+        poll: 'results',
+        key: 'getAllResults',
+        path: '/LabResults/v6/GetAllResults',
+        outcome: 'GET /LabResults/v6/GetAllResults -> 400',
+        said: { StatusCode: 400, ErrorMessage: 'Internal server error' },
+      },
+    ]) {
+      it(`a provider error on the ${refused.poll} poll is recorded in the audit trail`, async () => {
+        const since = Date.now()
+        const armed = expectOk<{ scenario: ArmedScenario }>(
+          await mock.post('/__control__/scenarios', { key: refused.key, status: 400, once: true }),
+          `arm a one-shot 400 on the next ${refused.poll} poll`,
+        ).scenario
+        let records: AuditRecord[] = []
+        try {
+          records = await pollUntil(async () => await failedGets(refused.path, since), (found) => found.length > 0, POLL_WAIT_MS, 1_000)
+        } finally {
+          /* Consumed by the poll when all went well; disarmed here, by its id, when it did not. */
+          await mock.delete(`/__control__/scenarios/${refused.key}?id=${armed.id}`).catch(() => undefined)
+        }
+        expect(records.map(outcomeOf)).toEqual([refused.outcome])
+        const { body } = expectOk<{ body: unknown }>(
+          await admin.get(`/admin/external-requests/${records[0]._id}`),
+          `read the refused ${refused.poll} poll's audit record by its id`,
+        )
+        expect(body).toMatchObject(refused.said)
+      }, POLL_WAIT_MS + 30_000)
+    }
+
+    /* A call that gets no answer is recorded with status 0. dmi-engine-common's `BaseApiService`
+     * retries such a call once, 100 ms later, so a fault armed for one request costs one request, not
+     * the poll. dmi-api stores the record without the error's code; which failure it was is on the
+     * fault's own record. */
+    for (const failure of [
+      { name: 'reset', spec: { fault: 'reset' }, outcome: 'reset' },
+      { name: 'stalled after its headers', spec: { fault: 'stall', bytes: 0, capMs: 2_000 }, outcome: 'capped' },
+    ]) {
+      it(`a status poll whose connection is ${failure.name} is recorded in the audit trail with status 0`, async () => {
+        const since = Date.now()
+        const { result: records, fault } = await withFault({ key: 'getStatus', ...failure.spec }, async () => {
+          await pollUntil(async () => await faultOn('getStatus'), (now) => now?.requests[0]?.ms != null, POLL_WAIT_MS, 250)
+          return await pollUntil(async () => await failedGets('/LabResults/v6/GetStatus', since), (found) => found.length > 0, POLL_WAIT_MS, 1_000)
+        })
+        expect(fired(fault)).toEqual({ hits: 1, outcomes: [failure.outcome] })
+        expect(records.map(outcomeOf)).toEqual(['GET /LabResults/v6/GetStatus?serviceType=labOrder -> 0'])
+      }, POLL_WAIT_MS * 2 + 30_000)
+    }
+
+    it('a placement whose connection is closed with no answer reaches the operator as `socket hang up`', async () => {
+      /* A FIN with no response, which Node's HTTP client reports as `socket hang up` (src/mock-faults;
+       * a RST is `read ECONNRESET`). A placement is not retried. The reason is what #35 adds: it hands
+       * it on as the HttpException's cause, which the integration's error mapper reads. Before, the
+       * operator got a bare `Failed to POST <url>`. */
+      const { result: response, fault } = await withFault(
+        { key: 'placeOrder', fault: 'reset', close: 'fin' },
+        async () => await org.api.post('/orders', payloadFor([KIDNEY_PANEL_CODE]), { autoSubmitOrder: true }),
+      )
+      console.log(`[antech-v6-scenario] placement reset with a FIN -> HTTP ${response.status}: ${response.text.slice(0, 300)}`)
+      expect(fired(fault)).toEqual({ hits: 1, outcomes: ['reset'] })
+      expect({ ok: response.ok, errors: response.body?.errors }).toEqual({
+        ok: false,
+        errors: [failedPost('/LabOrders/v6/Order'), 'socket hang up'],
+      })
+    }, 30_000)
+
+    describe('a token Antech stops accepting (nominal-systems/dmi-engine-antech-v6-integration#95)', () => {
+      /* The integration caches its token per user and clinic for 12 hours, in each engine process,
+       * and `withAuthentication` is its recovery: a call refused with 401 logs in again, refreshes
+       * the cache and is retried once. The mock's revocation (its header, load-bearing detail 10)
+       * stages a vendor that stops accepting the tokens it has issued while its login keeps working,
+       * as Wisdom Panel did on 2026-11-23. The first two tests prove the revocation reaches the
+       * integration's calls, and that a placement recovers from a 401 and does not try to when the
+       * refusal is a 5xx; the last is the polls' own recovery.
+       *
+       * Each test arms the revocation for as long as it needs it and disarms it in a `finally`, by
+       * the id its arming answered with, so a `finally` that runs late cannot disarm the next test's;
+       * and the describe around this one checks after each test that nothing is left armed, clearing
+       * whatever is. Disarming makes the revoked tokens good again, so the polls recover whatever the
+       * integration did: were its own recovery to break, the tests that follow would otherwise find an
+       * engine holding a dead token for 12 hours. */
+
+      /* Whether the worker's polls met a 401 revocation: both feeds refused, or one once a new login
+       * came after it. The two polls share the worker's cached token, so an integration that logs in
+       * again on a refused poll can cache the new token before the other poll reads it, and spare
+       * that poll its refusal. Without a login, both must be refused. */
+      function pollsRefused (now: Revocation | null): boolean {
+        const feeds = [now?.refused.getStatusLabOrder ?? 0, now?.refused.getAllResults ?? 0].filter((refusals) => refusals >= 1).length
+        return feeds === 2 || (feeds === 1 && (now?.logins ?? 0) >= 1)
+      }
+
+      /* Before a revocation, both engine processes must hold a token it will refuse, as they do
+       * after any earlier test: the worker once it has answered a poll of each feed, the api
+       * process after a placement, which also caches the test guide's point-of-care codes (for an
+       * hour). Done here so that the tests do not depend on the ones before them. Run on its own, a
+       * test would otherwise arm the revocation before the worker's first login, which then falls
+       * after it and is accepted; or place its order with a fresh login, past the revocation; or
+       * read the test guide with the refused token, whose 404 the integration takes for a missing
+       * guide, so that the order goes to the pre-order endpoint instead. */
+      async function warmPlacementPath (before: string): Promise<void> {
+        const warm = expectOk<{ status: string }>(
+          await org.api.post('/orders', payloadFor([KIDNEY_PANEL_CODE]), { autoSubmitOrder: true }),
+          `place an order before ${before}`,
+        )
+        expect(warm.status).toBe('SUBMITTED')
+        const polled = await pollUntil(
+          async () =>
+            expectOk<{ getStatusLabOrder: number, getAllResults: number }>(
+              await mock.get('/__control__/calls'),
+              'read the mock call counters',
+            ),
+          (calls) => calls.getStatusLabOrder >= 1 && calls.getAllResults >= 1,
+          ORDER_ACK_WAIT_MS,
+          500,
+        )
+        expect({ ordersPolled: polled.getStatusLabOrder >= 1, resultsPolled: polled.getAllResults >= 1 }).toEqual({
+          ordersPolled: true,
+          resultsPolled: true,
+        })
+      }
+
+      it('a revocation refuses the tokens issued before it and accepts those issued after: the polls are refused, a placement logs in again and goes through, and the orders poll acknowledges it', async () => {
+        await warmPlacementPath('the revocation')
+        /* A token of this test's own, issued before the revocation. */
+        const oldToken = await mintToken()
+        const payload = payloadFor([KIDNEY_PANEL_CODE], {
+          requisitionId: `hrn-v6-revoked-placement-${randomUUID().slice(0, 8)}`,
+        })
+        const requisitionId = payload.requisitionId as string
+
+        let revocation: Revocation | null = null
+        let polls: Revocation | null = null
+        let oldAnswer: { status: number, body: any } = { status: 0, body: null }
+        let newAnswer: { status: number, body: any } = { status: 0, body: null }
+        let placed: ApiResponse | undefined
+        const armed = await armRevocation()
+        try {
+          /* At least the worker's, the api process's and this test's. */
+          expect(armed.revokedTokens).toBeGreaterThanOrEqual(3)
+
+          /* A disarm naming another arming's id leaves this one armed: what keeps a cleanup that runs
+           * late from disarming a later test's revocation. */
+          const byAnotherId = expectOk<{ cleared: boolean, revocation: Revocation | null }>(
+            await mock.delete(`/__control__/revocation?id=${armed.id + 1}`),
+            'disarm the revocation by an id it does not have',
+          )
+          const stillArmed = await revocationNow()
+          expect({ byAnotherId, stillArmed: stillArmed?.id }).toEqual({
+            byAnotherId: { cleared: false, revocation: null },
+            stillArmed: armed.id,
+          })
+
+          /* The worker's next ticks meet it on the feeds the polls read. */
+          polls = await pollUntil(revocationNow, pollsRefused, POLL_WAIT_MS, 500)
+
+          /* The old token is refused, in the envelope the mock answers a token it does not take
+           * with; a token from a login made now is accepted. */
+          oldAnswer = await labOrderFeedWith(oldToken)
+          newAnswer = await labOrderFeedWith(await mintToken())
+
+          /* A placement: the api process's cached token is refused with a 401 that reaches the
+           * integration whole (the placement's accession-id extractor reads the request, not the
+           * error body), so `withAuthentication` logs in again and the order goes through. */
+          placed = await org.api.post('/orders', payload, { autoSubmitOrder: true })
+          revocation = await disarmRevocation(armed.id)
+        } finally {
+          await disarmRevocation(armed.id)
+        }
+
+        expect({ pollsRefused: pollsRefused(polls), refused: polls?.refused, logins: polls?.logins }).toEqual({
+          pollsRefused: true,
+          refused: polls?.refused,
+          logins: polls?.logins,
+        })
+        expect(oldAnswer).toEqual({
+          status: 401,
+          body: {
+            type: 'https://www.rfc-editor.org/rfc/rfc9110.html#status.401',
+            message: 'Access token is invalid.',
+            status: 401,
+            errorDetails: {},
+            isSuccess: false,
+            requestId: expect.any(String),
+          },
+        })
+        expect({ status: newAnswer.status, keys: Object.keys(newAnswer.body ?? {}).sort() }).toEqual({
+          status: 200,
+          keys: ['LabOrders', 'LabResults'],
+        })
+
+        expect({ httpStatus: placed?.status, status: placed?.body?.status, errors: placed?.body?.errors }).toEqual({
+          httpStatus: 201,
+          status: 'SUBMITTED',
+          errors: undefined,
+        })
+        /* Refused once, then placed: the only way past the refusal is a token issued after it. The
+         * logins are not counted: the worker's refused polls add theirs (the last test here). */
+        expect({ placementRefused: revocation?.refused.orderPlacement }).toEqual({ placementRefused: 1 })
+        expect((await mockOrder(requisitionId)).kind).toBe('order')
+
+        /* And the polls run on: the order placed in the window is acknowledged. The revocation is
+         * disarmed by now; that they recover while it is armed is the last test's. */
+        await waitForOrderAck(requisitionId)
+      }, POLL_WAIT_MS + ORDER_ACK_WAIT_MS + 30_000)
+
+      it('a revocation answered 500 is not taken for a stale token: nothing logs in again, and the placement fails with the provider\'s wording', async () => {
+        /* The status is the revocation's parameter. `withAuthentication` logs in again on a 401 only,
+         * which is what keeps a provider outage answered 5xx from doubling into a login per call
+         * (the same guard nominal-systems/dmi-engine-wisdom-panel-integration#53 asks for). On the
+         * polls a 5xx is retried once, 100 ms later, and the poll fails; at placement, which is not
+         * retried, the provider's wording reaches the operator. */
+        await warmPlacementPath('the 500 revocation')
+        const payload = payloadFor([KIDNEY_PANEL_CODE], {
+          requisitionId: `hrn-v6-revoked-500-${randomUUID().slice(0, 8)}`,
+        })
+        const requisitionId = payload.requisitionId as string
+
+        let revocation: Revocation | null = null
+        let placed: ApiResponse | undefined
+        const armed = await armRevocation(500)
+        try {
+          placed = await org.api.post('/orders', payload, { autoSubmitOrder: true })
+          console.log(
+            `[antech-v6-scenario] placement under a 500 revocation -> HTTP ${placed.status}: ${placed.text.slice(0, 300)}`,
+          )
+          /* And the polls meet it too, so that "no login" covers them as well. */
+          await pollUntil(
+            revocationNow,
+            (now) => (now?.refused.getStatusLabOrder ?? 0) >= 1 && (now?.refused.getAllResults ?? 0) >= 1,
+            POLL_WAIT_MS,
+            500,
+          )
+          revocation = await disarmRevocation(armed.id)
+        } finally {
+          await disarmRevocation(armed.id)
+        }
+
+        expect({ ok: placed?.ok, errors: placed?.body?.errors }).toEqual({
+          ok: false,
+          errors: [failedPost('/LabOrders/v6/Order'), 'Access token is invalid.'],
+        })
+        expect({
+          status: revocation?.status,
+          placementRefused: revocation?.refused.orderPlacement,
+          labOrderFeedRefused: (revocation?.refused.getStatusLabOrder ?? 0) >= 1,
+          resultsFeedRefused: (revocation?.refused.getAllResults ?? 0) >= 1,
+          logins: revocation?.logins,
+        }).toEqual({ status: 500, placementRefused: 1, labOrderFeedRefused: true, resultsFeedRefused: true, logins: 0 })
+        /* The provider never took the order. */
+        expect((await mock.get(`/__control__/orders/${encodeURIComponent(requisitionId)}`)).status).toBe(404)
+      }, POLL_WAIT_MS + 30_000)
+
+      it('the integration logs in again when Antech stops accepting its token, and both polls deliver again', async () => {
+        /* When Antech refuses the cached token with a 401, the next orders poll and the next results
+         * poll recover as a placement does: each refused poll logs in again, the new token is cached,
+         * and the records waiting on each feed are delivered — a draft the clinic completed reaches
+         * dmi-api as SUBMITTED, and a result as a FINAL report. A regression guard for
+         * nominal-systems/dmi-engine-antech-v6-integration#95, where no poll logged in again and
+         * nothing was delivered for as long as the token stayed refused (up to the cache's 12 hours).
+         *
+         * HOW MANY LOGINS: one or two, one per refused poll. The orders and the results poll are two
+         * Bull queues whose repeat jobs fall on the same instants (Bull 4 schedules an `every` job at
+         * the next multiple of the interval since the epoch), so both read the cached token before
+         * either has replaced it, both are refused, and each logs in: two logins in the same second,
+         * one per poll, as measured. That is the recovery working. Should one poll's new token be
+         * cached before the other poll reads one, only the first is refused, and there is one login:
+         * so a refused poll is asked for, not both (`pollsRefused`). What the upper bound still
+         * catches is a token that is not cached: a login on every tick. So the test watches two more
+         * orders polls after both deliveries, which would bring such an integration to at least four.
+         * Nothing else logs in while the revocation is armed here: this test places its two orders
+         * before arming it, so the api process makes no call in the window, and the scenario logs in
+         * to the mock itself only in the tests above.
+         *
+         * WHAT IT RESTS ON: the 401 reaching `withAuthentication`. Before dmi-engine-common 1.8.0 the
+         * TypeError described at the top of this block took its place, `BaseApiService` retried that
+         * as a network failure and then threw a 500, and `isUnauthorized` saw 500. The first test
+         * above is the positive twin: the same revocation at placement, whose 401 always got through.
+         *
+         * Two records wait for the recovery, one per feed: a draft placed before the revocation and
+         * completed after it (the orders channel, which is the only one that can move it to
+         * SUBMITTED), and an order acknowledged before it whose result is seeded after it (the
+         * results channel, the only one that writes a report FINAL). They show that both feeds
+         * deliver again, not that each poll logged in for itself: the polls share one cached token,
+         * so a login by either also serves the other from its next tick. */
+        const resultOrder = await placeAcknowledgedOrder('revoked token result')
+        const draftPayload = payloadFor([referenceLabCode], {
+          requisitionId: `hrn-v6-revoked-token-draft-${randomUUID().slice(0, 8)}`,
+        })
+        const draftRequisitionId = draftPayload.requisitionId as string
+        const draft = expectOk<{ id: string, status: string }>(
+          await org.api.post('/orders', draftPayload, { autoSubmitOrder: true }),
+          'place the reference-lab draft for the orders feed',
+        )
+        expect(draft.status).toBe('WAITING_FOR_INPUT')
+
+        let revocation: Revocation | null = null
+        let draftStatus: unknown
+        let reportStatus: unknown
+        const armed = await armRevocation()
+        try {
+          expectOk(
+            await mock.post(`/__control__/orders/${encodeURIComponent(draftRequisitionId)}/promote`, {}),
+            'complete the draft at the provider',
+          )
+          expectOk(
+            await mock.post(`/__control__/orders/${encodeURIComponent(resultOrder.requisitionId)}/results`, {
+              unitCodeResults: [{ orderCode: KIDNEY_PANEL_CODE, testCodeResults: KIDNEY_PANEL }],
+              pendingTestCount: 0,
+              totalTestCount: 1,
+            }),
+            'seed the result for the results feed',
+          )
+
+          const relogin = await pollUntil(revocationNow, (now) => (now?.logins ?? 0) >= 1, POLL_WAIT_MS, 1_000)
+          expect({ loggedInAgain: (relogin?.logins ?? 0) >= 1, refused: relogin?.refused }).toEqual({
+            loggedInAgain: true,
+            refused: relogin?.refused,
+          })
+
+          draftStatus = (
+            await pollUntil(
+              async () => await org.api.get(`/orders/${draft.id}`),
+              (response) => response.body?.status === 'SUBMITTED',
+              COMPLETION_WAIT_MS,
+              1_000,
+            )
+          ).body?.status
+          reportStatus = (
+            await pollUntil(
+              async () => await org.api.get(`/orders/${resultOrder.orderId}/report`),
+              (response) => response.body?.status === 'FINAL',
+              COMPLETION_WAIT_MS,
+              1_000,
+            )
+          ).body?.status
+          /* Two more orders polls answered, with the revocation still armed. */
+          const ordersPolls = async (): Promise<number> =>
+            expectOk<{ getStatusLabOrder: number }>(await mock.get('/__control__/calls'), 'read the mock call counters')
+              .getStatusLabOrder
+          const pollsAfter = await ordersPolls()
+          await pollUntil(ordersPolls, (polls) => polls >= pollsAfter + 2, POLL_WAIT_MS, 500)
+          revocation = await disarmRevocation(armed.id)
+        } finally {
+          await disarmRevocation(armed.id)
+        }
+
+        expect({ draft: draftStatus, report: reportStatus }).toEqual({ draft: 'SUBMITTED', report: 'FINAL' })
+        const logins = revocation?.logins ?? 0
+        expect({
+          pollsRefused: pollsRefused(revocation),
+          oneOrTwoLogins: logins >= 1 && logins <= 2,
+          logins,
+          refused: revocation?.refused,
+        }).toEqual({ pollsRefused: true, oneOrTwoLogins: true, logins, refused: revocation?.refused })
+      }, ORDER_ACK_WAIT_MS + POLL_WAIT_MS * 2 + COMPLETION_WAIT_MS * 2 + 30_000)
     })
   })
 

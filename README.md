@@ -345,12 +345,21 @@ engine over MQTT) against a real provider loop. Which loop is picked by `HARNESS
   armed, answering `cleared: false` and `revocation: null` otherwise, so a test whose cleanup runs
   late (after a jest timeout) cannot disarm a later test's revocation; with no id it disarms
   whatever is armed, which only the sweeps after each test do. Disarming makes the refused tokens
-  good again: the integration caches a token for 12 hours in each engine process, and a test that
-  ended with one still held would leave the polls failing for the rest of the run. With it, the
-  loop shows that a placement whose cached token is refused with a 401 logs in again and goes
-  through, and that a refusal answered 500 makes nothing log in; and it pins, as a tripwire, that
-  the two polls do not recover
+  good again: the integration caches a token for 12 hours in each engine process and replaces it
+  early only on a 401, so were that recovery to break, a test that ended with one still held would
+  leave the polls failing for the rest of the run. With it, the loop shows that a placement whose
+  cached token is refused with a 401 logs in again and goes through, that a refusal answered 500
+  makes nothing log in, and that a poll refused with a 401 logs in again and both polls deliver what
+  waited on them
   ([dmi-engine-antech-v6-integration#95](https://github.com/nominal-systems/dmi-engine-antech-v6-integration/issues/95)).
+  The polls can do so only because a failed call's error gets past dmi-engine-common's logging
+  interceptor, since its 1.8.0
+  ([dmi-engine-common#33](https://github.com/nominal-systems/dmi-engine-common/pull/33)); the loop
+  also shows a poll Antech refused in the audit trail, on either feed, with its status and what
+  Antech said. A status poll that got no answer, its connection reset, stalled after its headers or
+  held past the timeout, is there with status 0, and a placement closed with no answer reaches the
+  operator as `["Failed to POST <url>", "socket hang up"]`
+  ([dmi-engine-common#35](https://github.com/nominal-systems/dmi-engine-common/pull/35)).
   Arming an error scenario answers with its `id`, from the same counter (`scenario.id`), and
   `DELETE /__control__/scenarios/<key>?id=<id>` disarms whichever of the key's scenario and
   transport fault is that arming, and nothing else: `cleared` says whether it was the scenario,
@@ -1192,8 +1201,10 @@ scenarios/
   antech-v6-full-stack.e2e.ts the antech-v6 loop (HARNESS_FULL_STACK=1 HARNESS_STACK=antech-v6); closes end to end,
                               a result or order the provider redelivers unchanged changes nothing
                               (dmi-api#409), a 503's Retry-After is honoured (dmi-engine-common#27),
-                              a token the provider revokes is replaced at placement, a status poll
-                              held past the HTTP timeout is given up on and asked again
+                              a token the provider revokes is replaced, at placement and on both
+                              polls, a poll the provider refuses or never answers is in the audit
+                              trail (dmi-engine-common#33), a status poll held past the HTTP timeout
+                              is given up on and asked again
                               (dmi-engine-antech-v6-integration#70); an engine that cannot reach
                               Redis at start exits, and recovers once Redis is back (dmi-engine#68);
                               the audit trail filters by accession id in either case (dmi-api#407);
