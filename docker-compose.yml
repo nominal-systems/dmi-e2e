@@ -406,6 +406,8 @@ services:
       REDIS_PORT: '6379'
       ANTECH_V6_POLLING_INTERVAL_MS: '${HARNESS_ANTECH_V6_POLL_MS:-3000}'
       WISDOM_PANEL_POLLING_INTERVAL_MS: '${HARNESS_WISDOM_PANEL_POLL_MS:-3000}'
+      # 5 minutes by default; the wisdom-panel tests refuse tokens seconds apart.
+      WISDOM_PANEL_TOKEN_INVALIDATION_COOLDOWN_MS: '${HARNESS_WISDOM_PANEL_TOKEN_COOLDOWN_MS:-1000}'
       # The antech-v6 integration's timeout for a call to Antech (60 s by default), dialled down so
       # that the test of a status poll held past it costs about 21 s instead of 61 s. It stays well
       # above the 13 s for which the engine-timeout tests hold a placement (dmi-api's
