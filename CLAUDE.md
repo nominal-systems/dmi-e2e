@@ -132,9 +132,9 @@ that reading is wrong, mock and integration agree on a fiction and the test is g
   refusal would be invention — which leaves the scenario's control-plane assertion (device sent,
   `ivls` empty) as the only detector on that side. Read the order's device serial from the mock's
   `/ivls/devices`, never a literal.
-- **Poll intervals differ.** Some integrations expose an env knob the harness dials down (~3s);
-  others hardcode ~30s. Budget scenario timeouts for at least one full poll tick and don't mistake
-  the wait for a hang.
+- **Poll intervals are dialled down.** Every loop's integration reads its poll interval from the
+  environment, and compose sets 3 s (`HARNESS_*_POLL_MS`); their defaults are 30 s to 10 min.
+  Budget scenario timeouts for at least one full poll tick and don't mistake the wait for a hang.
 - **A loop can be hosted by a shared engine container, built from several checkouts.** The Antech
   V6 and Wisdom Panel integrations are npm modules imported by `dmi-engine`; their loops stand up
   the real engine, as prod runs it (an `api` process for the MQTT handlers, a `worker` for the

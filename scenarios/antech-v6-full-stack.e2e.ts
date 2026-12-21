@@ -80,18 +80,45 @@ import { tripwire } from '../src/tripwire'
  * endpoint does — a BreedID that does not belong to its SpeciesID. A mock that substituted its own
  * values would make the forwarding assertions below pass against its own invention. */
 
-/* The compose profile's ANTECH_V6_POLLING_INTERVAL_MS. */
-const POLL_MS = 3_000
+/* The integration's poll interval, ANTECH_V6_POLLING_INTERVAL_MS, as the compose profile sets it:
+ * from HARNESS_ANTECH_V6_POLL_MS, 3000 when that is unset or empty. Read from this process's own
+ * environment, as the idexx scenario reads HARNESS_IDEXX_POLL_MS: a value in a slot tree's .env
+ * reaches compose but not the test. */
+const POLL_MS = Number(process.env.HARNESS_ANTECH_V6_POLL_MS || 3_000)
+if (!(Number.isInteger(POLL_MS) && POLL_MS > 0)) {
+  throw new Error(`HARNESS_ANTECH_V6_POLL_MS='${process.env.HARNESS_ANTECH_V6_POLL_MS}' is not an interval in milliseconds`)
+}
 
 /* Generous multiples of the poll interval rather than tight ones: the first tick only happens once
  * the integration's start event has been handled and the repeatable jobs scheduled, and the orders
- * poll does a login + status + per-order result-status + (sometimes) a TRF fetch per tick. */
+ * poll does a status call, a result-status call per order and (sometimes) a TRF fetch per tick. It
+ * logs in only when it holds no token yet or its token is refused: the token is cached for 12 hours
+ * (dmi-engine-antech-v6-integration#69, pinned below). */
 const COMPLETION_WAIT_MS = 60_000
 const ORDER_ACK_WAIT_MS = 45_000
-/* How long to wait before concluding that something did NOT happen. Used by the status-poll audit
- * tripwire, by the guard that a COMPLETED order does not go back, and by the two provider statuses
- * that leave an order SUBMITTED, where a short budget is the point. */
-const NEGATIVE_WAIT_MS = 20_000
+/* How long to wait before concluding that something did NOT happen: four polls. Used by the guard
+ * that a COMPLETED order does not go back and by the two provider statuses that leave an order
+ * SUBMITTED, each of which starts its wait once the poll it is about has been seen: the mock has
+ * acknowledged the order at its new status. The rows that move an order give dmi-api
+ * STATUS_APPLIED_WAIT_MS from that same point, which is longer, but a positive spends it only on a
+ * red. Four polls are enough here because the integration emits the status before it acknowledges
+ * it: in those rows dmi-api had applied the status 7-10 ms before the mock recorded the
+ * acknowledgement (12 of 12, measured on one machine). And used by the tripwires, for the wait their
+ * defect makes run out: the state a fix would bring follows from the next poll or the one after. */
+const NEGATIVE_WAIT_MS = POLL_MS * 4
+/* How long to wait for the polls to reach something they are sure to reach, such as a fault or a
+ * revocation armed on the feeds they read. Generous, since it ends as soon as they do. */
+const POLL_WAIT_MS = 20_000
+/* The integration's timeout for a call to Antech: ANTECH_V6_HTTP_TIMEOUT_MS, 60 s by default, which
+ * the compose profile sets from HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS. Read from this process's own
+ * environment, like HARNESS_IDEXX_HTTP_TIMEOUT_MS in the idexx scenario: a value in a slot tree's
+ * .env reaches compose but not the test. */
+const HTTP_TIMEOUT_MS = Number(process.env.HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS || 20_000)
+if (!(Number.isInteger(HTTP_TIMEOUT_MS) && HTTP_TIMEOUT_MS > 0)) {
+  throw new Error(
+    `HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS='${process.env.HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS}' is not a timeout in milliseconds`,
+  )
+}
 /* How long dmi-api gets to apply a status the orders poll has delivered. The orders-channel tests
  * start this wait only once the mock has re-acknowledged the order at its new status, and the
  * integration emits `external_orders` BEFORE it acknowledges, so all that is left is dmi-api
@@ -548,6 +575,34 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
   /* What a fault did, as one value: how many requests it took, and what became of each. */
   function fired (fault: Fault): { hits: number, outcomes: Array<string | null> } {
     return { hits: fault.hits, outcomes: fault.requests.map((request) => request.outcome) }
+  }
+
+  interface AuditRecord { _id: string, url: string, status: number, method: string }
+
+  /* The audit records of this integration's GETs of `path` that failed since `since`: refused by the
+   * provider, or, at status 0, never answered. dmi-api runs on this host and stamps a record when it
+   * receives it, after the call failed, so `since` needs no slack: a slack would reach back to the
+   * records of the test before. */
+  async function failedGets (path: string, since: number): Promise<AuditRecord[]> {
+    return expectOk<{ data: AuditRecord[] }>(
+      await admin.get('/admin/external-requests', {
+        providers: 'antech-v6',
+        integrationId: org.integrationId,
+        method: 'GET',
+        startDate: new Date(since).toISOString(),
+        page: 1,
+        limit: 200,
+      }),
+      `read the audit trail for failed calls to ${path}`,
+    ).data.filter((record) => new URL(record.url).pathname === path && (record.status === 0 || record.status >= 400))
+  }
+
+  /* Such a record as `GET <path> -> <status>`, with the status feed's serviceType: `labOrder` is the
+   * orders poll's own call, which each poll makes first. */
+  function outcomeOf (record: AuditRecord): string {
+    const { pathname, searchParams } = new URL(record.url)
+    const serviceType = searchParams.get('serviceType')
+    return `${record.method} ${pathname}${serviceType == null ? '' : `?serviceType=${serviceType}`} -> ${record.status}`
   }
 
   /* Whatever is still armed at the mock is cleared, and then named as a failure. Run after each test
@@ -1280,6 +1335,145 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
     }, ORDER_ACK_WAIT_MS + 30_000)
   })
 
+  describe('the audit trail filtered by accession id (nominal-systems/dmi-api#407)', () => {
+    /* `GET /admin/external-requests?accessionId=` matches the records whose `accessionIds` hold the id
+     * as given, upper-cased or lower-cased: one order's calls can store it in different cases (Antech
+     * keeps the case the PIMS sent on the order), and an operator types it either way. Two orders of
+     * this test's own, one placed with a lower-case id and one with an upper-case id, each asked for in
+     * the other case: the first is found only through the lower-cased form, the second only through
+     * the upper-cased one. Both placements are in the unfiltered trail first, so a filter that did
+     * nothing would list the other order's placement too. */
+    interface Listing { total: number, data: Array<{ _id: string, url: string, accessionIds?: string[] }> }
+
+    async function listed (accessionId?: string): Promise<Listing> {
+      return expectOk<Listing>(
+        await admin.get('/admin/external-requests', {
+          providers: 'antech-v6',
+          integrationId: org.integrationId,
+          ...(accessionId !== undefined && { accessionId }),
+          page: 1,
+          limit: 200,
+        }),
+        `read the audit trail${accessionId !== undefined ? ` for accession id ${accessionId}` : ''}`,
+      )
+    }
+
+    function placementsOf (listing: Listing, requisitionId: string): number {
+      return listing.data.filter((record) => record.url.includes('/LabOrders/v6/Order') && (record.accessionIds ?? []).includes(requisitionId)).length
+    }
+
+    it('each of two orders is listed on its own, asked for in its own case or the other', async () => {
+      const suffix = randomUUID().slice(0, 8)
+      const lower = `hrn-v6-accession-${suffix}`
+      const upper = `HRN-V6-ACCESSION-${suffix.toUpperCase()}-B`
+      for (const requisitionId of [lower, upper]) {
+        const created = expectOk<{ status: string }>(
+          await org.api.post('/orders', payloadFor([KIDNEY_PANEL_CODE], { requisitionId }), { autoSubmitOrder: true }),
+          `place order ${requisitionId}`,
+        )
+        expect(created.status).toBe('SUBMITTED')
+      }
+      const everything = await pollUntil(
+        async () => await listed(),
+        (now) => placementsOf(now, lower) === 1 && placementsOf(now, upper) === 1,
+        ORDER_ACK_WAIT_MS,
+        1_000,
+      )
+      expect({ lower: placementsOf(everything, lower), upper: placementsOf(everything, upper) }).toEqual({ lower: 1, upper: 1 })
+
+      const byCase = async (requisitionId: string, askedAs: string): Promise<Record<string, unknown>> => {
+        const listing = await listed(askedAs)
+        return {
+          itsPlacement: placementsOf(listing, requisitionId),
+          onlyItsOwn: listing.data.every((record) => (record.accessionIds ?? []).includes(requisitionId)),
+          totalIsTheListed: listing.total === listing.data.length,
+        }
+      }
+      const found = { itsPlacement: 1, onlyItsOwn: true, totalIsTheListed: true }
+      expect({
+        lowerAsPlaced: await byCase(lower, lower),
+        lowerAskedInUpperCase: await byCase(lower, lower.toUpperCase()),
+        upperAskedInLowerCase: await byCase(upper, upper.toLowerCase()),
+      }).toEqual({ lowerAsPlaced: found, lowerAskedInUpperCase: found, upperAskedInLowerCase: found })
+      const unknown = await listed(`hrn-v6-no-such-order-${suffix}`)
+      expect({ total: unknown.total, listed: unknown.data.length }).toEqual({ total: 0, listed: 0 })
+    }, ORDER_ACK_WAIT_MS + 30_000)
+  })
+
+  describe('the access token is cached across polls (dmi-engine-antech-v6-integration#69)', () => {
+    /* The integration caches its access token per user and clinic, in each engine process, for 12
+     * hours, and logs in again only when a call is refused with a 401: the re-login is pinned in the
+     * revocation describe below, at placement and on the polls. Before #69 it logged in before every request, so each
+     * orders poll and each results poll cost a login of their own. The revocation tests below lean on
+     * the cache too, since their polls are refused only while they hold a token from before the
+     * arming, but a red there reads as a revocation that did not take; this one names the logins. The
+     * worker answering the polls
+     * has logged in by now (the tests above waited on both feeds), and nothing else calls Antech
+     * while this test watches, so its login count must stand still while the polls go on. */
+    it('three more ticks of each poll cost no login', async () => {
+      const calls = async (): Promise<{ login: number, getStatusLabOrder: number, getAllResults: number }> =>
+        expectOk<{ login: number, getStatusLabOrder: number, getAllResults: number }>(
+          await mock.get('/__control__/calls'),
+          'read the mock call counters',
+        )
+      const before = await calls()
+      expect(before.login).toBeGreaterThanOrEqual(1)
+      const after = await pollUntil(
+        calls,
+        (now) => now.getStatusLabOrder >= before.getStatusLabOrder + 3 && now.getAllResults >= before.getAllResults + 3,
+        POLL_MS * 6,
+        500,
+      )
+      expect({
+        ordersPolls: after.getStatusLabOrder - before.getStatusLabOrder >= 3,
+        resultsPolls: after.getAllResults - before.getAllResults >= 3,
+        newLogins: after.login - before.login,
+      }).toEqual({ ordersPolls: true, resultsPolls: true, newLogins: 0 })
+    }, POLL_MS * 6 + 10_000)
+  })
+
+  describe('names are fitted to Antech\'s character rule and field lengths (dmi-engine-antech-v6-integration#92)', () => {
+    /* Antech takes letters, digits, spaces, `'` and `-` in a name, and refuses a name longer than its
+     * field (client 20, doctor 30, pet 32) as if the field were missing. A PIMS sends whatever the
+     * practice typed, so the integration fits each name before placement: accents dropped, quotes and
+     * apostrophe look-alikes made `'`, any other character one `-`, then cut to the field's length
+     * with no trailing space left. The client's names are trimmed first. The mock records the names
+     * as they arrived and enforces neither rule, so what it holds is what the integration sent. */
+    it('names with accents, typographic quotes, an emoji, a `&` and too many characters reach Antech fitted', async () => {
+      const payload = payloadFor([KIDNEY_PANEL_CODE], {
+        requisitionId: `hrn-v6-names-${randomUUID().slice(0, 8)}`,
+        patient: patientFor({ name: 'Sir “Barks-a-Lot” the Fourth of Kent' }),
+        client: { firstName: '  José María ', lastName: 'O’Brien & Fitzgerald-Hughes' },
+        veterinarian: { firstName: '🐾 Zoë', lastName: 'Kowalczyk-Wiśniewska Szczepańska' },
+      })
+      const created = expectOk<{ status: string }>(
+        await org.api.post('/orders', payload, { autoSubmitOrder: true }),
+        'place the order whose names need fitting',
+      )
+      expect(created.status).toBe('SUBMITTED')
+
+      const received = await mockOrder(payload.requisitionId as string)
+      expect({
+        petName: received.petName,
+        clientFirstName: received.clientFirstName,
+        clientLastName: received.clientLastName,
+        doctorFirstName: received.doctorFirstName,
+        doctorLastName: received.doctorLastName,
+      }).toEqual({
+        /* The quotes become `'`; cut at 32, which lands after a space, and the space goes too. */
+        petName: "Sir 'Barks-a-Lot' the Fourth of",
+        /* Trimmed, and the accents dropped. */
+        clientFirstName: 'Jose Maria',
+        /* `’` becomes `'` and `&` a `-`; cut at 20. */
+        clientLastName: "O'Brien - Fitzgerald",
+        /* The emoji, one character, becomes one `-`. */
+        doctorFirstName: '- Zoe',
+        /* The accents dropped; cut at 30. */
+        doctorLastName: 'Kowalczyk-Wisniewska Szczepans',
+      })
+    }, 30_000)
+  })
+
   describe('a bird goes out as its mapped breed\'s species, else as the Avian mapping and its default breed', () => {
     /* dmi has one species for birds, `Avian`; Antech has twelve, each with its own breeds, and
      * refuses a breed sent under another species. So the breed is what names a bird's species:
@@ -1496,6 +1690,55 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       expect(received.orderCodes).toEqual([referenceLabCode])
     }, 60_000)
 
+    it('the engine logs the pre-order by its ClinicAccessionID, and its access token is in no log line', async () => {
+      /* The integration used to log each pre-order as `Antech V6 pre-order placed. Finalize it at:
+       * <submissionUri>`, and the link ends in the token the placement login returned, so every
+       * pre-order put a live Antech credential in the engine's log. Asked for in the review of
+       * https://github.com/nominal-systems/dmi-engine-antech-v6-integration/pull/89: log the
+       * ClinicAccessionID instead, which is enough to trace the order. The link itself keeps the
+       * token (the test above): the PIMS opens it, and the token is what signs the test guide in. */
+      const order = expectOk<{ submissionUri: string }>(
+        await org.api.get(`/orders/${draftOrderId}`),
+        'read the draft back',
+      )
+      const token = new URL(order.submissionUri).searchParams.get('accessToken') ?? ''
+      expect(token).not.toBe('')
+
+      /* Both engine processes, from their start. The integration logs the line before it answers
+       * the placement, so it is normally there already; waited for, because docker reads a
+       * container's output on its own schedule, and the log is read in full only once it is in. */
+      const placed = (line: string): boolean => line.includes('pre-order placed') && line.includes(draftRequisitionId)
+      const fromTheStart = Date.UTC(2000, 0, 1)
+      const lines = await pollUntil(
+        async () => (await Promise.all(['dmi-engine-api', 'dmi-engine-worker'].map(async (service) => await serviceLogs(service, fromTheStart)))).join('\n').split(/\r?\n/),
+        (all) => all.some(placed),
+        20_000,
+        500,
+      )
+      /* A line as text, the logger's colours taken out; a failure prints it with the token masked. */
+      const plain = (line: string): string => line.replace(/\u001b\[[0-9;]*m/g, '')
+      const masked = (line: string): string => plain(line).split(token).join('<the draft\'s token>')
+
+      /* The pre-order is logged once, by its ClinicAccessionID. The line is pinned to its end, because
+       * the old one names the ClinicAccessionID too, inside its link. */
+      expect({ preOrderLines: lines.filter(placed).length }).toEqual({ preOrderLines: 1 })
+      expect(masked(lines.find(placed) ?? '')).toMatch(new RegExp(`Antech V6 pre-order placed\\. ClinicAccessionID=${draftRequisitionId}$`))
+
+      /* THE POINT OF THIS TEST: no line of the engine's log carries the token, whether it prints the
+       * pre-order's link, the token on its own, or the link encoded. */
+      expect(lines.filter((line) => line.includes(token)).map(masked)).toEqual([])
+
+      /* And the lines that would are there, with the credential masked. dmi-engine-common's HTTP layer
+       * prints two kinds under HTTP_DEBUG, which this harness sets on the engine: a request's
+       * `accessToken` header, and the interceptor's line for a test-guide request, which carries the
+       * token in the query. It masks both since 1.8.0 (nominal-systems/dmi-engine-common#32). Without
+       * them the check above would pass on an engine that logs none of its requests. */
+      expect({
+        maskedHeader: lines.some((line) => /^"accessToken": "\*\*\*",?$/.test(plain(line).trim())),
+        maskedQuery: lines.some((line) => plain(line).includes('[AntechV6ApiInterceptor] GET ') && plain(line).includes('/Tests/v6?accesstoken=***&')),
+      }).toEqual({ maskedHeader: true, maskedQuery: true })
+    }, 60_000)
+
     it('the draft is invisible to the status feeds and has no TRF, and dmi keeps it WAITING_FOR_INPUT', async () => {
       /* A pre-order enters NEITHER status feed and its requisition form does not exist — the
        * provider's own behaviour, and the reason the engine has no observable signal for the
@@ -1592,6 +1835,49 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       expect(received.trfFetches).toBeGreaterThanOrEqual(1)
     }, ORDER_ACK_WAIT_MS * 2 + 30_000)
 
+    it('the TRF fetch is in the audit trail with its PDF replaced by a stub (dmi-engine-antech-v6-integration#68)', async () => {
+      /* The integration's interceptor records every call it does not filter, the TRF fetch included,
+       * and dmi-api stores the record whole. A PDF stored inline fills the provider's partition, so
+       * the interceptor replaces a binary or `application/pdf` body with
+       * `{contentType, byteLength, bodyOmitted: true}` and keeps the rest of the record. The list
+       * route leaves every body out; the by-id route returns it, so the stub is read there. Its
+       * `byteLength` is checked against the form dmi-api stored for the order, which is the same
+       * document. */
+      const listed = await pollUntil(
+        async () =>
+          expectOk<{ data: Array<{ _id: string, url: string, status: number }> }>(
+            await admin.get('/admin/external-requests', {
+              providers: 'antech-v6',
+              integrationId: org.integrationId,
+              page: 1,
+              limit: 200,
+            }),
+            'read the antech-v6 audit trail',
+          ).data.filter((record) => record.url.includes(`/HTPDF/trf/pims/${draftRequisitionId}`)),
+        (records) => records.length > 0,
+        ORDER_ACK_WAIT_MS,
+        1_000,
+      )
+      /* Newest first. Each fetch serves a freshly generated form, and dmi-api keeps the first one it
+       * stored, so the oldest answered fetch is the stored form's. */
+      const answered = listed.filter((record) => record.status === 200).reverse()
+      expect(answered.length).toBeGreaterThanOrEqual(1)
+      const bodies: unknown[] = []
+      for (const fetched of answered) {
+        bodies.push(expectOk<{ body: unknown }>(
+          await admin.get(`/admin/external-requests/${fetched._id}`),
+          'read a TRF fetch\'s audit record by its id',
+        ).body)
+      }
+      const manifest = expectOk<{ data: string }>(
+        await org.api.get(`/orders/${draftOrderId}/manifest`),
+        'read the order form dmi-api stored',
+      )
+      const stub = { contentType: 'application/pdf', byteLength: expect.any(Number), bodyOmitted: true }
+      expect(bodies).toEqual(answered.map(() => stub))
+      expect((bodies[0] as { byteLength: number }).byteLength).toBe(Buffer.from(manifest.data, 'base64').byteLength)
+    }, ORDER_ACK_WAIT_MS + 30_000)
+
     it('seeding a result completes the promoted order too', async () => {
       expectOk(
         await mock.post(`/__control__/orders/${encodeURIComponent(draftRequisitionId)}/results`, {
@@ -1631,6 +1917,100 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       expect(sdma?.referenceRange?.[0]?.low ?? null).toBeNull()
       expect(sdma?.interpretation).toMatchObject({ code: 'H' })
     }, COMPLETION_WAIT_MS + 30_000)
+  })
+
+  describe('a test guide Antech cannot serve leaves IhdMnemonic to decide auto-submit (dmi-engine-antech-v6-integration#77)', () => {
+    /* Auto-submit goes to the order endpoint only when every ordered code is point-of-care, and the
+     * integration asks Antech's test guide which codes are (POC_FLAG=Y). When the guide cannot be
+     * read, the provider configuration's `IhdMnemonic` list decides instead: every code in it, an
+     * order; otherwise a pre-order. Before #77 a guide that failed always meant a pre-order.
+     *
+     * The guide's answer is cached for an hour per engine process, keyed by base URL, clinic and the
+     * integration's `labId`, and the loop's integration has read it by now. So this test places
+     * through an integration of its own whose `labId` is 0. dmi-api requires the option, and the
+     * integration reads anything but a positive integer as no lab: it sends no `LabID` (the mock
+     * refuses another lab's) and caches the guide's answer under no lab, a key nothing has read. The
+     * integration is on a provider configuration of its own that carries `IhdMnemonic`: dmi-api
+     * stores a configuration key it does not declare as it is given. It is never started, so it
+     * schedules no polls. Its placed order is on the clinic's feed, which the loop's own integration
+     * polls; nothing in this file reads orders by that pet's name or counts the organization's
+     * orders, and the guide answers again once the scenario is disarmed. */
+    afterEach(expectNothingLeftArmed)
+
+    it('with the test guide failing, an order whose codes are all in IhdMnemonic is placed, and one with a code outside it is pre-ordered', async () => {
+      const configuration = expectOk<{ id: string }>(
+        await org.api.post('/providers/antech-v6/configurations', {
+          configuration: {
+            baseUrl: env.antechV6.baseUrl,
+            uiBaseUrl: env.antechV6.uiBaseUrl,
+            PimsIdentifier: env.antechV6.pimsIdentifier,
+            IhdMnemonic: [KIDNEY_PANEL_CODE],
+          },
+        }),
+        'create a provider configuration that carries IhdMnemonic',
+      )
+      const practice = expectOk<{ id: string }>(
+        await org.api.post('/practices', { name: `practice-ihd-mnemonic-${randomUUID().slice(0, 8)}` }),
+        'create a practice for the IhdMnemonic integration',
+      )
+      const integration = expectOk<{ id: string }>(
+        await org.api.post('/integrations', {
+          practiceId: practice.id,
+          providerConfigurationId: configuration.id,
+          integrationOptions: {
+            username: env.antechV6.username,
+            password: env.antechV6.password,
+            clinicId: env.antechV6.clinicId,
+            labId: '0',
+            autoSubmitEnabled: true,
+          },
+        }),
+        'create an integration whose labId names no lab',
+      )
+      const place = (testCodes: string[]): Record<string, unknown> => ({
+        ...orderPayload(integration.id, {
+          patient: patientFor({ name: 'Ihdtest' }),
+          testCodes: testCodes.map((code) => ({ code })),
+        }),
+        requisitionId: `hrn-v6-ihd-${randomUUID().slice(0, 8)}`,
+      })
+      const inMnemonic = place([KIDNEY_PANEL_CODE])
+      const outsideIt = place([KIDNEY_PANEL_CODE, referenceLabCode])
+
+      const since = await lastLoggedSeq()
+      /* Standing, so the guide's one retry (a 5xx is retried once) is refused too, and both
+       * placements meet it; disarmed by its id in the `finally`. */
+      const armed = expectOk<{ scenario: { id: number } }>(
+        await mock.post('/__control__/scenarios', {
+          key: 'testGuide',
+          status: 500,
+          body: { StatusCode: 500, ErrorMessage: 'Internal Server Error' },
+        }),
+        'arm a standing 500 on the test guide',
+      ).scenario
+      let placed: ApiResponse | undefined
+      let preOrdered: ApiResponse | undefined
+      let guideCalls: LoggedCall[] = []
+      try {
+        placed = await org.api.post('/orders', inMnemonic, { autoSubmitOrder: true })
+        preOrdered = await org.api.post('/orders', outsideIt, { autoSubmitOrder: true })
+        guideCalls = await loggedCalls('testGuide', since)
+      } finally {
+        await mock.delete(`/__control__/scenarios/testGuide?id=${armed.id}`).catch(() => undefined)
+      }
+
+      /* The guide was asked, and refused every time: the codes did not come from a cache. */
+      expect({
+        asked: guideCalls.length > 0,
+        statuses: [...new Set(guideCalls.map((call) => call.status))],
+      }).toEqual({ asked: true, statuses: [500] })
+      expect({ status: placed?.status, dmiStatus: placed?.body?.status }).toEqual({ status: 201, dmiStatus: 'SUBMITTED' })
+      expect({ status: preOrdered?.status, dmiStatus: preOrdered?.body?.status }).toEqual({ status: 201, dmiStatus: 'WAITING_FOR_INPUT' })
+      expect({
+        inMnemonic: (await mockOrder(inMnemonic.requisitionId as string)).kind,
+        outsideIt: (await mockOrder(outsideIt.requisitionId as string)).kind,
+      }).toEqual({ inMnemonic: 'order', outsideIt: 'preorder' })
+    }, 30_000)
   })
 
   describe('a partial result is amended in place', () => {
@@ -1748,6 +2128,36 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
        * acknowledged order back on the orders feed. */
       await waitForOrderStatus(org.api, partialOrderId, 'COMPLETED')
     }, COMPLETION_WAIT_MS + 30_000)
+  })
+
+  describe('a non-numeric result keeps its unit (dmi-engine-antech-v6-integration#72, nominal-systems/dmi-api#350)', () => {
+    /* A comparator result (`< 5`) is not a number, so it reaches dmi-api as a `valueString` with no
+     * `valueQuantity` to carry its unit. The integration copies Antech's `Unit` onto the item
+     * itself, and dmi-api stores it on the observation, so the report reads `< 5 mg/dl` and not a
+     * bare `< 5`. */
+    it('a result of `< 5` with a unit reaches the report as that valueString, with its units', async () => {
+      const { orderId, requisitionId } = await placeAcknowledgedOrder('non-numeric unit')
+      expectOk(
+        await mock.post(`/__control__/orders/${encodeURIComponent(requisitionId)}/results`, {
+          unitCodeResults: [{
+            orderCode: KIDNEY_PANEL_CODE,
+            testCodeResults: [{ test: 'BUN', testCodeExtID: 'BUN', result: '< 5', unit: 'mg/dl', range: '9.0-29.0' }],
+          }],
+          pendingTestCount: 0,
+          totalTestCount: 1,
+        }),
+        'seed a comparator result with a unit',
+      )
+      const report = await pollUntil(
+        async () => await org.api.get(`/orders/${orderId}/report`),
+        (response) => response.body?.status === 'FINAL',
+        COMPLETION_WAIT_MS,
+        1_000,
+      )
+      expect(report.body?.status).toBe('FINAL')
+      const bun = (await observationsFor(orderId)).find((observation) => observation.code === 'BUN') as Observation & { units?: string | null }
+      expect({ valueString: bun?.valueString, units: bun?.units }).toEqual({ valueString: '< 5', units: 'mg/dl' })
+    }, ORDER_ACK_WAIT_MS + COMPLETION_WAIT_MS + 30_000)
   })
 
   describe('refusals surface end to end', () => {
@@ -3121,18 +3531,14 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
   describe('a Retry-After from Antech is honoured (nominal-systems/dmi-engine-common#27)', () => {
     /* dmi-engine-common's `BaseApiService.get` retries a GET once when it fails with a 5xx, a 429 or
      * no response: after 100 ms by default, or after the response's `Retry-After` when it carries
-     * one (capped at 60 s). That is #27, released in dmi-engine-common 1.7.0, the version dmi-engine's
-     * lockfile resolves. Whether Antech ever sends the header is not known; the mock sends it when a
-     * scenario asks (its header).
+     * one (capped at 60 s). That is #27, released in dmi-engine-common 1.7.0. Whether Antech ever
+     * sends the header is not known; the mock sends it when a scenario asks (its header).
      *
-     * WHICH ENDPOINT. The retry decides its delay from the error it is handed, and on 1.7.0 the
-     * logging interceptor runs the integration's accession-id extractor on the error body first. On
-     * GetStatus and GetAllResults that extractor dereferences success-only keys, throws, and the
-     * TypeError replaces the provider's error: it has no response, so no header, and the retry runs
-     * after 100 ms whatever the provider said (the status-poll audit tripwire below is the same
-     * throw). The TRF's extractor reads the URL alone, so its error reaches the retry whole. And the
-     * TRF is fetched inside the orders poll, once per reference-lab order, which gives a call this
-     * test can single out: a promoted draft's. */
+     * WHICH ENDPOINT. The TRF is fetched inside the orders poll, once per reference-lab order, which
+     * gives a call this test can single out: a promoted draft's. Before dmi-engine-common 1.8.0 it
+     * also had to be a call whose error reached the retry whole. On GetStatus and GetAllResults the
+     * header was lost with the error (see "a failed call keeps its error" below), and the retry ran
+     * after 100 ms whatever Antech had said. */
     afterEach(expectNothingLeftArmed)
 
     const RETRY_AFTER_SECONDS = 2
@@ -3225,43 +3631,42 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
   })
 
   describe('a status poll held past the integration\'s HTTP timeout (nominal-systems/dmi-engine-antech-v6-integration#70)', () => {
-    /* #70 gave every Antech V6 call a timeout: `HttpModule.register({ timeout: 60000 })` in the
-     * integration's `antech-v6-api.module.ts`, 60 s and not configurable. Before it a call had none,
-     * and an answer Antech held, held the poll with it. The orders queue runs one poll at a time
+    /* #70 gave every Antech V6 call a timeout, set by `HttpModule.register` in the integration's
+     * `antech-v6-api.module.ts`: ANTECH_V6_HTTP_TIMEOUT_MS, 60 s by default and 20 s here
+     * (HTTP_TIMEOUT_MS). Before it a call had none, and an answer Antech held, held the poll with
+     * it. The orders queue runs one poll at a time
      * (`ANTECH_V6_ORDERS_CONCURRENCY`, 1 by default and not set here), and Bull 4 creates a
      * repeatable job's next run only when the current one starts (`nextJobFromJobData`), so while one
      * orders poll is open no other runs: the next falls due and waits for it.
      *
      * What tells the two apart is the held request itself, and this is what the test asserts. With
-     * the timeout the integration gives up on it at 60 s (the fault's outcome `client-closed`, 60 s
-     * after it arrived) and, since a call that got no response is retried once by dmi-engine-common's
-     * `BaseApiService` 100 ms later, asks again: the next status call comes within a second of it,
+     * the timeout the integration gives up on it at the timeout (the fault's outcome `client-closed`,
+     * HTTP_TIMEOUT_MS after it arrived) and, since a call that got no response is retried once by
+     * dmi-engine-common's `BaseApiService` 100 ms later, asks again: the next status call comes
+     * within a second of it,
      * answered, and an order placed meanwhile is delivered and acknowledged. Without the timeout
-     * nothing gives up: the held answer goes out at the end of the hold (`answered`, 62 s), and the
+     * nothing gives up: the held answer goes out at the end of the hold (`answered`), and the
      * poll carries on from there. A single held attempt therefore does not fail the poll, only the
-     * request; holding the retry too would fail the poll and double the time this costs. Nothing
-     * records the timed-out request but the mock: with dmi-engine-common 1.7.0 the logging
-     * interceptor reads `err.response.data` on an error that has no response and throws before it
-     * records anything (nominal-systems/dmi-engine-common#33 records it, with status 0).
+     * request; holding the retry too would fail the poll and double the time this costs.
      *
-     * The hold is the 60 s timeout and 2 s, as short as lets the timeout win with room to spare, and
-     * this test is what it costs the loop. */
+     * The hold is the timeout and 2 s, as short as lets the timeout win with room to spare, and this
+     * test is what it costs the loop. */
     afterEach(expectNothingLeftArmed)
 
-    const HTTP_TIMEOUT_MS = 60_000
     const HOLD_MS = HTTP_TIMEOUT_MS + 2_000
 
-    it('a status poll held past 60 s is given up on at 60 s and asked again, and the orders poll delivers an order placed meanwhile', async () => {
+    it('a status poll held past the integration\'s HTTP timeout is given up on at the timeout and asked again, and the orders poll delivers an order placed meanwhile', async () => {
       const payload = payloadFor([KIDNEY_PANEL_CODE], {
         requisitionId: `hrn-v6-held-poll-${randomUUID().slice(0, 8)}`,
       })
       const requisitionId = payload.requisitionId as string
       const since = await lastLoggedSeq()
+      const startedAt = Date.now()
 
       const { fault } = await withFault({ key: 'getStatus', fault: 'hold', delayMs: HOLD_MS }, async () => {
         /* The next status call is the orders poll's first, the labOrder feed: nothing else asks for
          * it, and nothing is waiting on the feed for a labResult call to follow one. */
-        const taken = await pollUntil(async () => await faultOn('getStatus'), (now) => (now?.hits ?? 0) >= 1, NEGATIVE_WAIT_MS, 250)
+        const taken = await pollUntil(async () => await faultOn('getStatus'), (now) => (now?.hits ?? 0) >= 1, POLL_WAIT_MS, 250)
         expect({ taken: taken?.hits }).toEqual({ taken: 1 })
         /* Placed while that poll is held: only a later status call can deliver it. */
         const created = expectOk<{ status: string }>(
@@ -3280,6 +3685,14 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
 
       /* Given up on by the integration at its timeout, not answered at the end of the hold. */
       const held = fault.requests[0]
+      if (held?.outcome === 'answered') {
+        throw new Error(
+          `the held status poll was answered at the end of its ${HOLD_MS} ms hold: the integration did not give up on it ` +
+            `at ${HTTP_TIMEOUT_MS} ms (HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS), so it does not take its timeout from ` +
+            'ANTECH_V6_HTTP_TIMEOUT_MS, or HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS is set only in a .env file, which compose ' +
+            'reads and this test does not',
+        )
+      }
       expect(fired(fault)).toEqual({ hits: 1, outcomes: ['client-closed'] })
       expect({
         heldMs: held.ms,
@@ -3298,7 +3711,17 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       const askedAgainMs = Date.parse(next.at) - gaveUpAt
       console.log(`[antech-v6-scenario] held status poll given up on after ${held.ms} ms, asked again ${askedAgainMs} ms later`)
       expect({ askedAgainMs, withinASecond: askedAgainMs >= 0 && askedAgainMs <= 1_000 }).toEqual({ askedAgainMs, withinASecond: true })
-    }, NEGATIVE_WAIT_MS + HOLD_MS + ORDER_ACK_WAIT_MS + 30_000)
+
+      /* And the call that timed out is in the audit trail, at status 0: Antech never answered it
+       * (nominal-systems/dmi-engine-common#33; "a failed call keeps its error" below). */
+      const recorded = await pollUntil(
+        async () => await failedGets('/LabResults/v6/GetStatus', startedAt),
+        (found) => found.length > 0,
+        STATUS_APPLIED_WAIT_MS,
+        500,
+      )
+      expect(recorded.map(outcomeOf)).toEqual(['GET /LabResults/v6/GetStatus?serviceType=labOrder -> 0'])
+    }, POLL_WAIT_MS + HOLD_MS + ORDER_ACK_WAIT_MS + STATUS_APPLIED_WAIT_MS + 30_000)
   })
 
   /* ---- tripwires ----
@@ -3343,57 +3766,6 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
         body: '',
       })
     })
-
-    tripwire('dmi-engine-common#29', 'a provider error on the status poll is recorded in the audit trail', async () => {
-      /* EXPECTED: when Antech answers a status poll with an error, the failure is stored as an
-       * external request with that status, so an operator can see what the provider said. ACTUAL:
-       * no record appears at all.
-       *
-       * The logging interceptor's rejection path calls its response handler with no filter and no
-       * guard, and the handler dereferences `body.LabOrders` / `body.LabResults` — keys an error
-       * body does not have. It throws a TypeError before emitting anything, so the provider's own
-       * explanation is discarded and the audit record is never written. The success path is safe
-       * because the endpoint always returns both keys. The shared interceptor owns the rejection
-       * path: nominal-systems/dmi-engine-common#33 fixed it on that repo's `main`, and
-       * nominal-systems/dmi-engine-common#29 stays open until dmi-engine runs a release with the
-       * fix. This test fires then.
-       *
-       * Scoped to GetStatus specifically: placement rejections elsewhere in this file DO produce
-       * 4xx audit records (their accession-id extraction is guarded), so an unscoped "is there a
-       * 4xx?" would pass for the wrong reason. */
-      const before = expectOk<{ data: Array<{ url: string, status: number }> }>(
-        await admin.get('/admin/external-requests', {
-          providers: 'antech-v6',
-          integrationId: org.integrationId,
-          page: 1,
-          limit: 200,
-        }),
-        'read the audit trail before injecting a status-poll failure',
-      ).data.filter((record) => record.url.includes('/LabResults/v6/GetStatus') && record.status >= 400)
-      expect(before).toHaveLength(0)
-
-      expectOk(
-        await mock.post('/__control__/scenarios', { key: 'getStatus', status: 400, once: true }),
-        'arm a one-shot 400 on the next status poll',
-      )
-
-      const records = await pollUntil(
-        async () =>
-          expectOk<{ data: Array<{ url: string, status: number }> }>(
-            await admin.get('/admin/external-requests', {
-              providers: 'antech-v6',
-              integrationId: org.integrationId,
-              page: 1,
-              limit: 200,
-            }),
-            'read the audit trail after injecting a status-poll failure',
-          ).data.filter((record) => record.url.includes('/LabResults/v6/GetStatus') && record.status >= 400),
-        (data) => data.length > 0,
-        NEGATIVE_WAIT_MS,
-        1_000,
-      )
-      expect(records.length).toBeGreaterThan(0)
-    }, NEGATIVE_WAIT_MS + 60_000)
 
     tripwire('dmi-engine-antech-v6-integration#88', 'an order for a patient with no species OR breed mapping is still placeable', async () => {
       /* EXPECTED: a patient whose species and breed both fail dmi-api's ref mapping still produces
@@ -3451,21 +3823,243 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
       ])
     }, 60_000)
 
+    describe('a placement that outlasts dmi-api\'s wait for the engine (nominal-systems/dmi-api#365)', () => {
+      /* dmi-api waits ENGINE_RESPONSE_TIMEOUT for the engine's answer to an order (10 s here,
+       * src/env.ts) and then records the order ERROR; nothing stops the engine, whose call to Antech
+       * may still succeed. A `hold` on the order endpoint stages that: the mock records the order on
+       * arrival, as Antech would, and answers it later. The hold stays well inside the integration's
+       * own HTTP timeout (HTTP_TIMEOUT_MS), so its answer reaches the integration, and each test
+       * waits for that answer to go out before it disarms the fault, because disarming destroys a
+       * held connection
+       * (src/mock-faults). Each order is for a pet of its own name, which is how the test finds it
+       * at the mock and in dmi-api.
+       *
+       * The tripwire's order carries no requisitionId, the case the issue describes: the
+       * integration then mints the ClinicAccessionID, so dmi-api has no id the provider knows until
+       * the engine answers. Such an order is on the provider's labOrder feed from the moment it is
+       * recorded, and an orders poll that reads it before the placement's answer is back cannot
+       * match it to the dmi order, which has no id yet, and records it as an order of its own: two
+       * dmi orders for one provider order, whether or not dmi-api then times out (seen here with a
+       * 3 s hold). That race is not #365's, so the tripwire does not count the orders, and the
+       * twin's order carries a requisitionId, by which dmi-api matches the polled order to it. */
+      afterEach(expectNothingLeftArmed)
+
+      const engineTimeoutMs = Number(appEnv().ENGINE_RESPONSE_TIMEOUT)
+      /* Answered well before dmi-api gives up, and well after it has. */
+      const HOLD_UNDER_MS = 3_000
+      const HOLD_PAST_MS = engineTimeoutMs + 3_000
+
+      /* A placement for a pet named `name`, with no requisitionId unless `requisitionId` is set. */
+      function placementFor (name: string, options: { requisitionId?: boolean } = {}): Record<string, unknown> {
+        const payload = payloadFor([KIDNEY_PANEL_CODE], { patient: patientFor({ name }) })
+        if (options.requisitionId !== true) delete payload.requisitionId
+        return payload
+      }
+
+      /* Letters only, which the integration's name rule passes as they are. */
+      function petName (prefix: string): string {
+        return prefix + randomUUID().replace(/[^a-f]/g, '').slice(0, 8)
+      }
+
+      async function atAntechFor (name: string): Promise<MockOrder[]> {
+        return expectOk<{ orders: MockOrder[] }>(await mock.get('/__control__/orders'), 'list the mock orders')
+          .orders.filter((order) => order.petName === name)
+      }
+
+      async function dmiOrdersFor (name: string): Promise<Array<{ status: string, externalId: string | null }>> {
+        return expectOk<Array<{ status: string, externalId: string | null, patient?: { name?: string } }>>(
+          await org.api.get('/orders'),
+          'list the organization\'s orders',
+        )
+          .filter((order) => order.patient?.name === name)
+          .map((order) => ({ status: order.status, externalId: order.externalId ?? null }))
+      }
+
+      it('the hold past the engine timeout ends inside the integration\'s HTTP timeout, as the tripwire below needs', () => {
+        /* Checked here and not in the tripwire: an error thrown there would read as its defect still
+         * being there, and the tripwire would stay green whatever a fix did. */
+        if (!(HOLD_PAST_MS < HTTP_TIMEOUT_MS)) {
+          throw new Error(
+            `ENGINE_RESPONSE_TIMEOUT (${engineTimeoutMs} ms) leaves no room for a hold the integration outwaits: ` +
+              `the hold is ${HOLD_PAST_MS} ms and its HTTP timeout ${HTTP_TIMEOUT_MS} ms (HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS)`,
+          )
+        }
+      })
+
+      it('a placement held under the engine timeout is answered late and placed: SUBMITTED, with the id the provider has', async () => {
+        /* The positive twin of the tripwire below: the hold path is live, the held answer reaches the
+         * integration and dmi-api, and the order is found at both ends by its pet's name. */
+        const name = petName('Heldtwin')
+        const startedAt = Date.now()
+        const { result: response, fault } = await withFault(
+          { key: 'placeOrder', fault: 'hold', delayMs: HOLD_UNDER_MS },
+          async () => await org.api.post('/orders', placementFor(name, { requisitionId: true }), { autoSubmitOrder: true }),
+        )
+        const tookMs = Date.now() - startedAt
+
+        expect(fired(fault)).toEqual({ hits: 1, outcomes: ['answered'] })
+        const atAntech = await atAntechFor(name)
+        expect(atAntech.map((order) => order.kind)).toEqual(['order'])
+        expect({
+          httpStatus: response.status,
+          status: response.body?.status,
+          externalId: response.body?.externalId,
+          waitedForTheHold: tookMs >= HOLD_UNDER_MS,
+        }).toEqual({ httpStatus: 201, status: 'SUBMITTED', externalId: atAntech[0].clinicAccessionId, waitedForTheHold: true })
+        expect(await dmiOrdersFor(name)).toEqual([{ status: 'SUBMITTED', externalId: atAntech[0].clinicAccessionId }])
+      }, HOLD_UNDER_MS + 30_000)
+
+      tripwire('dmi-api#365', 'an order the provider created after dmi-api stopped waiting ends with the provider\'s id and SUBMITTED, never a bare ERROR', async () => {
+        /* EXPECTED (nominal-systems/dmi-api#365's acceptance criteria): an engine RPC that times out
+         * while the provider does create the order leaves dmi-api with the provider's order id on it
+         * and the order in a correct state, never a bare ERROR with no ids: every dmi order for it
+         * SUBMITTED, as the provider has it, with the provider's id. ACTUAL: dmi-api answers the
+         * placement 504 and records the order ERROR with no external id; the engine's late answer is
+         * discarded. The provider's order reaches dmi-api only through the orders poll, which cannot
+         * match it to an order with no id and records it as an order of its own (the race in this
+         * describe's comment), so dmi-api holds that one, SUBMITTED, beside the ERROR.
+         *
+         * Held for the engine timeout and 3 s, then answered; the test waits for the answer to go out
+         * before it disarms (disarming would destroy it), and then gives dmi-api a few polls to put
+         * things right. The test before this one is its positive twin. */
+        const name = petName('Heldtrip')
+        const { result: response } = await withFault(
+          { key: 'placeOrder', fault: 'hold', delayMs: HOLD_PAST_MS },
+          async () => {
+            const placed = await org.api.post('/orders', placementFor(name), { autoSubmitOrder: true })
+            console.log(`[antech-v6-scenario] placement held past the engine timeout -> HTTP ${placed.status}: ${placed.text.slice(0, 300)}`)
+            await pollUntil(
+              async () => await faultOn('placeOrder'),
+              (now) => now?.requests[0]?.outcome === 'answered',
+              HOLD_PAST_MS + 10_000,
+              250,
+            )
+            return placed
+          },
+        )
+        const atAntech = await atAntechFor(name)
+        expect(atAntech.map((order) => order.kind)).toEqual(['order'])
+        const provided = { status: 'SUBMITTED', externalId: atAntech[0].clinicAccessionId }
+        const correct = (orders: Array<{ status: string, externalId: string | null }>): boolean =>
+          orders.length > 0 && orders.every((order) => order.status === provided.status && order.externalId === provided.externalId)
+        const stored = await pollUntil(async () => await dmiOrdersFor(name), correct, NEGATIVE_WAIT_MS, 1_000)
+        console.log(`[antech-v6-scenario] dmi orders for the held placement (POST answered ${response.status}): ${JSON.stringify(stored)}`)
+        expect(stored).toEqual(stored.length > 0 ? stored.map(() => provided) : [provided])
+      }, HOLD_PAST_MS + NEGATIVE_WAIT_MS + 40_000)
+    })
+  })
+
+  /* ---- a failed call keeps its error ----
+   *
+   * Regression guards for nominal-systems/dmi-engine-common#33 and
+   * nominal-systems/dmi-engine-common#35, which dmi-engine runs since it took dmi-engine-common
+   * 1.8.0. Before them, the logging interceptor handed the body of a failed call to
+   * the integration's `extractAccessionIds`, which reads keys only a success has on the two calls
+   * the polls make (`body.LabOrders` on GetStatus, `body.map` on GetAllResults). It threw a
+   * TypeError, and that replaced the provider's error for everything behind the interceptor: no
+   * audit record was written, and the poll saw a 500 whatever Antech had answered. A call that got
+   * no answer at all (its connection reset, or its body never finished) was lost the same way, on
+   * every endpoint: the interceptor read `err.response.data` on an error that has no response. */
+  describe('a failed call keeps its error (nominal-systems/dmi-engine-common#33 and nominal-systems/dmi-engine-common#35)', () => {
+    afterEach(expectNothingLeftArmed)
+
+    /* When Antech answers a poll with an error, the failure is stored as an external request with that
+     * status and the provider's body, so an operator can see what the provider said. The list route
+     * leaves the bodies out, so the body is read by the record's id. The error is armed for one call,
+     * so it is one record.
+     *
+     * Scoped to the call the poll makes: placement rejections elsewhere in this file produced 4xx
+     * records before the fix too (their accession ids come from the request, not from the answer), so
+     * an unscoped "is there a 4xx?" would pass for the wrong reason. */
+    for (const refused of [
+      {
+        poll: 'status',
+        key: 'getStatus',
+        path: '/LabResults/v6/GetStatus',
+        outcome: 'GET /LabResults/v6/GetStatus?serviceType=labOrder -> 400',
+        said: { status: 400, errors: { ServiceType: ['The Service Type is invalid. Please update and try again.'] } },
+      },
+      {
+        poll: 'results',
+        key: 'getAllResults',
+        path: '/LabResults/v6/GetAllResults',
+        outcome: 'GET /LabResults/v6/GetAllResults -> 400',
+        said: { StatusCode: 400, ErrorMessage: 'Internal server error' },
+      },
+    ]) {
+      it(`a provider error on the ${refused.poll} poll is recorded in the audit trail`, async () => {
+        const since = Date.now()
+        const armed = expectOk<{ scenario: ArmedScenario }>(
+          await mock.post('/__control__/scenarios', { key: refused.key, status: 400, once: true }),
+          `arm a one-shot 400 on the next ${refused.poll} poll`,
+        ).scenario
+        let records: AuditRecord[] = []
+        try {
+          records = await pollUntil(async () => await failedGets(refused.path, since), (found) => found.length > 0, POLL_WAIT_MS, 1_000)
+        } finally {
+          /* Consumed by the poll when all went well; disarmed here, by its id, when it did not. */
+          await mock.delete(`/__control__/scenarios/${refused.key}?id=${armed.id}`).catch(() => undefined)
+        }
+        expect(records.map(outcomeOf)).toEqual([refused.outcome])
+        const { body } = expectOk<{ body: unknown }>(
+          await admin.get(`/admin/external-requests/${records[0]._id}`),
+          `read the refused ${refused.poll} poll's audit record by its id`,
+        )
+        expect(body).toMatchObject(refused.said)
+      }, POLL_WAIT_MS + 30_000)
+    }
+
+    /* A call that gets no answer is recorded with status 0. dmi-engine-common's `BaseApiService`
+     * retries such a call once, 100 ms later, so a fault armed for one request costs one request, not
+     * the poll. dmi-api stores the record without the error's code; which failure it was is on the
+     * fault's own record. */
+    for (const failure of [
+      { name: 'reset', spec: { fault: 'reset' }, outcome: 'reset' },
+      { name: 'stalled after its headers', spec: { fault: 'stall', bytes: 0, capMs: 2_000 }, outcome: 'capped' },
+    ]) {
+      it(`a status poll whose connection is ${failure.name} is recorded in the audit trail with status 0`, async () => {
+        const since = Date.now()
+        const { result: records, fault } = await withFault({ key: 'getStatus', ...failure.spec }, async () => {
+          await pollUntil(async () => await faultOn('getStatus'), (now) => now?.requests[0]?.ms != null, POLL_WAIT_MS, 250)
+          return await pollUntil(async () => await failedGets('/LabResults/v6/GetStatus', since), (found) => found.length > 0, POLL_WAIT_MS, 1_000)
+        })
+        expect(fired(fault)).toEqual({ hits: 1, outcomes: [failure.outcome] })
+        expect(records.map(outcomeOf)).toEqual(['GET /LabResults/v6/GetStatus?serviceType=labOrder -> 0'])
+      }, POLL_WAIT_MS * 2 + 30_000)
+    }
+
+    it('a placement whose connection is closed with no answer reaches the operator as `socket hang up`', async () => {
+      /* A FIN with no response, which Node's HTTP client reports as `socket hang up` (src/mock-faults;
+       * a RST is `read ECONNRESET`). A placement is not retried. The reason is what #35 adds: it hands
+       * it on as the HttpException's cause, which the integration's error mapper reads. Before, the
+       * operator got a bare `Failed to POST <url>`. */
+      const { result: response, fault } = await withFault(
+        { key: 'placeOrder', fault: 'reset', close: 'fin' },
+        async () => await org.api.post('/orders', payloadFor([KIDNEY_PANEL_CODE]), { autoSubmitOrder: true }),
+      )
+      console.log(`[antech-v6-scenario] placement reset with a FIN -> HTTP ${response.status}: ${response.text.slice(0, 300)}`)
+      expect(fired(fault)).toEqual({ hits: 1, outcomes: ['reset'] })
+      expect({ ok: response.ok, errors: response.body?.errors }).toEqual({
+        ok: false,
+        errors: [failedPost('/LabOrders/v6/Order'), 'socket hang up'],
+      })
+    }, 30_000)
+
     describe('a token Antech stops accepting (nominal-systems/dmi-engine-antech-v6-integration#95)', () => {
       /* The integration caches its token per user and clinic for 12 hours, in each engine process,
        * and `withAuthentication` is its recovery: a call refused with 401 logs in again, refreshes
        * the cache and is retried once. The mock's revocation (its header, load-bearing detail 10)
        * stages a vendor that stops accepting the tokens it has issued while its login keeps working,
        * as Wisdom Panel did on 2026-11-23. The first two tests prove the revocation reaches the
-       * integration's calls and that the recovery runs where a 401 reaches it, and does not where
-       * the refusal is a 5xx; the tripwire after them is the polls, where the 401 does not reach it.
+       * integration's calls, and that a placement recovers from a 401 and does not try to when the
+       * refusal is a 5xx; the last is the polls' own recovery.
        *
        * Each test arms the revocation for as long as it needs it and disarms it in a `finally`, by
        * the id its arming answered with, so a `finally` that runs late cannot disarm the next test's;
-       * and this describe checks after each test that nothing is left armed, clearing whatever is.
-       * Disarming makes the revoked tokens good again, so the polls recover whatever the integration
-       * did; the tests that follow would otherwise find an engine holding a dead token for 12 hours. */
-      afterEach(expectNothingLeftArmed)
+       * and the describe around this one checks after each test that nothing is left armed, clearing
+       * whatever is. Disarming makes the revoked tokens good again, so the polls recover whatever the
+       * integration did: were its own recovery to break, the tests that follow would otherwise find an
+       * engine holding a dead token for 12 hours. */
 
       /* Whether the worker's polls met a 401 revocation: both feeds refused, or one once a new login
        * came after it. The two polls share the worker's cached token, so an integration that logs in
@@ -3506,7 +4100,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
         })
       }
 
-      it('a revocation refuses the tokens issued before it and accepts those issued after: the polls are refused, a placement logs in again and goes through, and disarmed the polls resume', async () => {
+      it('a revocation refuses the tokens issued before it and accepts those issued after: the polls are refused, a placement logs in again and goes through, and the orders poll acknowledges it', async () => {
         await warmPlacementPath('the revocation')
         /* A token of this test's own, issued before the revocation. */
         const oldToken = await mintToken()
@@ -3538,7 +4132,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
           })
 
           /* The worker's next ticks meet it on the feeds the polls read. */
-          polls = await pollUntil(revocationNow, pollsRefused, NEGATIVE_WAIT_MS, 500)
+          polls = await pollUntil(revocationNow, pollsRefused, POLL_WAIT_MS, 500)
 
           /* The old token is refused, in the envelope the mock answers a token it does not take
            * with; a token from a login made now is accepted. */
@@ -3580,17 +4174,15 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
           status: 'SUBMITTED',
           errors: undefined,
         })
-        /* Refused once, then placed: the only way past the refusal is a token issued after it. And
-         * at least two logins in the window, this test's own and the api process's. */
-        expect({ placementRefused: revocation?.refused.orderPlacement, loggedIn: (revocation?.logins ?? 0) >= 2 }).toEqual({
-          placementRefused: 1,
-          loggedIn: true,
-        })
+        /* Refused once, then placed: the only way past the refusal is a token issued after it. The
+         * logins are not counted: the worker's refused polls add theirs (the last test here). */
+        expect({ placementRefused: revocation?.refused.orderPlacement }).toEqual({ placementRefused: 1 })
         expect((await mockOrder(requisitionId)).kind).toBe('order')
 
-        /* Disarmed, the polls run again: the order placed in the window is acknowledged. */
+        /* And the polls run on: the order placed in the window is acknowledged. The revocation is
+         * disarmed by now; that they recover while it is armed is the last test's. */
         await waitForOrderAck(requisitionId)
-      }, NEGATIVE_WAIT_MS + ORDER_ACK_WAIT_MS + 30_000)
+      }, POLL_WAIT_MS + ORDER_ACK_WAIT_MS + 30_000)
 
       it('a revocation answered 500 is not taken for a stale token: nothing logs in again, and the placement fails with the provider\'s wording', async () => {
         /* The status is the revocation's parameter. `withAuthentication` logs in again on a 401 only,
@@ -3616,7 +4208,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
           await pollUntil(
             revocationNow,
             (now) => (now?.refused.getStatusLabOrder ?? 0) >= 1 && (now?.refused.getAllResults ?? 0) >= 1,
-            NEGATIVE_WAIT_MS,
+            POLL_WAIT_MS,
             500,
           )
           revocation = await disarmRevocation(armed.id)
@@ -3637,47 +4229,40 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
         }).toEqual({ status: 500, placementRefused: 1, labOrderFeedRefused: true, resultsFeedRefused: true, logins: 0 })
         /* The provider never took the order. */
         expect((await mock.get(`/__control__/orders/${encodeURIComponent(requisitionId)}`)).status).toBe(404)
-      }, NEGATIVE_WAIT_MS + 30_000)
+      }, POLL_WAIT_MS + 30_000)
 
-      tripwire('dmi-engine-antech-v6-integration#95', 'the integration logs in again when Antech stops accepting its token, and both polls deliver again', async () => {
-        /* EXPECTED: when Antech refuses the cached token with a 401, the next orders poll and the
-         * next results poll recover as a placement does: each refused poll logs in again, the new
-         * token is cached, and the records waiting on each feed are delivered — a draft the clinic
-         * completed reaches dmi-api as SUBMITTED, and a result as a FINAL report. ACTUAL: no poll
-         * logs in again, and nothing is delivered for as long as the token stays refused (up to the
-         * cache's 12 hours).
+      it('the integration logs in again when Antech stops accepting its token, and both polls deliver again', async () => {
+        /* When Antech refuses the cached token with a 401, the next orders poll and the next results
+         * poll recover as a placement does: each refused poll logs in again, the new token is cached,
+         * and the records waiting on each feed are delivered — a draft the clinic completed reaches
+         * dmi-api as SUBMITTED, and a result as a FINAL report. A regression guard for
+         * nominal-systems/dmi-engine-antech-v6-integration#95, where no poll logged in again and
+         * nothing was delivered for as long as the token stayed refused (up to the cache's 12 hours).
          *
          * HOW MANY LOGINS: one or two, one per refused poll. The orders and the results poll are two
          * Bull queues whose repeat jobs fall on the same instants (Bull 4 schedules an `every` job at
          * the next multiple of the interval since the epoch), so both read the cached token before
          * either has replaced it, both are refused, and each logs in: two logins in the same second,
-         * one per poll, measured against dmi-engine-common `main`, where the polls do recover. That
-         * is the recovery working, not the defect. Should one poll's new token be cached before the
-         * other poll reads one, only the first is refused, and there is one login: so a refused poll
-         * is asked for, not both (`pollsRefused`). What the upper bound still catches is a token
-         * that is not cached: a login on every tick. So the test watches two more orders polls after
-         * both deliveries, which would bring such an integration to at least four. Nothing else logs
-         * in while the revocation is armed here: this test places its two orders before arming it,
-         * so the api process makes no call in the window, and the scenario logs in to the mock
-         * itself only in the tests above.
+         * one per poll, as measured. That is the recovery working. Should one poll's new token be
+         * cached before the other poll reads one, only the first is refused, and there is one login:
+         * so a refused poll is asked for, not both (`pollsRefused`). What the upper bound still
+         * catches is a token that is not cached: a login on every tick. So the test watches two more
+         * orders polls after both deliveries, which would bring such an integration to at least four.
+         * Nothing else logs in while the revocation is armed here: this test places its two orders
+         * before arming it, so the api process makes no call in the window, and the scenario logs in
+         * to the mock itself only in the tests above.
          *
-         * WHY: on the polls the 401 never reaches `withAuthentication`. With the dmi-engine-common
-         * that dmi-engine resolves (1.7.0), the logging interceptor hands the error body to the
-         * integration's `extractAccessionIds`, which dereferences `body.LabOrders` /
-         * `body.LabResults` on GetStatus and calls `body.map` on GetAllResults; on an error body
-         * that throws a TypeError, which has no response, so `BaseApiService` retries it as a
-         * network failure and then throws a 500, and `isUnauthorized` sees 500. The first test above
-         * is the positive twin: the same revocation, a 401 that reaches the recovery at placement,
-         * and a login. Filed as nominal-systems/dmi-engine-antech-v6-integration#95; its fix is
-         * expected from a dmi-engine-common release carrying nominal-systems/dmi-engine-common#33,
-         * which passes the provider's error through, so this should flip with the dmi-engine
-         * lockfile bump to it.
+         * WHAT IT RESTS ON: the 401 reaching `withAuthentication`. Before dmi-engine-common 1.8.0 the
+         * TypeError described at the top of this block took its place, `BaseApiService` retried that
+         * as a network failure and then threw a 500, and `isUnauthorized` saw 500. The first test
+         * above is the positive twin: the same revocation at placement, whose 401 always got through.
          *
-         * Two records wait for the recovery, one per feed, so a recovery of one poll alone is not
-         * enough: a draft placed before the revocation and completed after it (the orders channel,
-         * which is the only one that can move it to SUBMITTED), and an order acknowledged before it
-         * whose result is seeded after it (the results channel, the only one that writes a report
-         * FINAL). */
+         * Two records wait for the recovery, one per feed: a draft placed before the revocation and
+         * completed after it (the orders channel, which is the only one that can move it to
+         * SUBMITTED), and an order acknowledged before it whose result is seeded after it (the
+         * results channel, the only one that writes a report FINAL). They show that both feeds
+         * deliver again, not that each poll logged in for itself: the polls share one cached token,
+         * so a login by either also serves the other from its next tick. */
         const resultOrder = await placeAcknowledgedOrder('revoked token result')
         const draftPayload = payloadFor([referenceLabCode], {
           requisitionId: `hrn-v6-revoked-token-draft-${randomUUID().slice(0, 8)}`,
@@ -3707,7 +4292,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
             'seed the result for the results feed',
           )
 
-          const relogin = await pollUntil(revocationNow, (now) => (now?.logins ?? 0) >= 1, NEGATIVE_WAIT_MS, 1_000)
+          const relogin = await pollUntil(revocationNow, (now) => (now?.logins ?? 0) >= 1, POLL_WAIT_MS, 1_000)
           expect({ loggedInAgain: (relogin?.logins ?? 0) >= 1, refused: relogin?.refused }).toEqual({
             loggedInAgain: true,
             refused: relogin?.refused,
@@ -3734,7 +4319,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
             expectOk<{ getStatusLabOrder: number }>(await mock.get('/__control__/calls'), 'read the mock call counters')
               .getStatusLabOrder
           const pollsAfter = await ordersPolls()
-          await pollUntil(ordersPolls, (polls) => polls >= pollsAfter + 2, NEGATIVE_WAIT_MS, 500)
+          await pollUntil(ordersPolls, (polls) => polls >= pollsAfter + 2, POLL_WAIT_MS, 500)
           revocation = await disarmRevocation(armed.id)
         } finally {
           await disarmRevocation(armed.id)
@@ -3748,124 +4333,7 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
           logins,
           refused: revocation?.refused,
         }).toEqual({ pollsRefused: true, oneOrTwoLogins: true, logins, refused: revocation?.refused })
-      }, ORDER_ACK_WAIT_MS + NEGATIVE_WAIT_MS * 2 + COMPLETION_WAIT_MS * 2 + 30_000)
-    })
-
-    describe('a placement that outlasts dmi-api\'s wait for the engine (nominal-systems/dmi-api#365)', () => {
-      /* dmi-api waits ENGINE_RESPONSE_TIMEOUT for the engine's answer to an order (10 s here,
-       * src/env.ts) and then records the order ERROR; nothing stops the engine, whose call to Antech
-       * may still succeed. A `hold` on the order endpoint stages that: the mock records the order on
-       * arrival, as Antech would, and answers it later. The hold stays well inside the integration's
-       * own 60 s HTTP timeout, so its answer reaches the integration, and each test waits for that
-       * answer to go out before it disarms the fault, because disarming destroys a held connection
-       * (src/mock-faults). Each order is for a pet of its own name, which is how the test finds it
-       * at the mock and in dmi-api.
-       *
-       * The tripwire's order carries no requisitionId, the case the issue describes: the
-       * integration then mints the ClinicAccessionID, so dmi-api has no id the provider knows until
-       * the engine answers. Such an order is on the provider's labOrder feed from the moment it is
-       * recorded, and an orders poll that reads it before the placement's answer is back cannot
-       * match it to the dmi order, which has no id yet, and records it as an order of its own: two
-       * dmi orders for one provider order, whether or not dmi-api then times out (seen here with a
-       * 3 s hold). That race is not #365's, so the tripwire does not count the orders, and the
-       * twin's order carries a requisitionId, by which dmi-api matches the polled order to it. */
-      afterEach(expectNothingLeftArmed)
-
-      const engineTimeoutMs = Number(appEnv().ENGINE_RESPONSE_TIMEOUT)
-      const HTTP_TIMEOUT_MS = 60_000
-      /* Answered well before dmi-api gives up, and well after it has. */
-      const HOLD_UNDER_MS = 3_000
-      const HOLD_PAST_MS = engineTimeoutMs + 3_000
-
-      /* A placement for a pet named `name`, with no requisitionId unless `requisitionId` is set. */
-      function placementFor (name: string, options: { requisitionId?: boolean } = {}): Record<string, unknown> {
-        const payload = payloadFor([KIDNEY_PANEL_CODE], { patient: patientFor({ name }) })
-        if (options.requisitionId !== true) delete payload.requisitionId
-        return payload
-      }
-
-      /* Letters only, which the integration's name rule passes as they are. */
-      function petName (prefix: string): string {
-        return prefix + randomUUID().replace(/[^a-f]/g, '').slice(0, 8)
-      }
-
-      async function atAntechFor (name: string): Promise<MockOrder[]> {
-        return expectOk<{ orders: MockOrder[] }>(await mock.get('/__control__/orders'), 'list the mock orders')
-          .orders.filter((order) => order.petName === name)
-      }
-
-      async function dmiOrdersFor (name: string): Promise<Array<{ status: string, externalId: string | null }>> {
-        return expectOk<Array<{ status: string, externalId: string | null, patient?: { name?: string } }>>(
-          await org.api.get('/orders'),
-          'list the organization\'s orders',
-        )
-          .filter((order) => order.patient?.name === name)
-          .map((order) => ({ status: order.status, externalId: order.externalId ?? null }))
-      }
-
-      it('a placement held under the engine timeout is answered late and placed: SUBMITTED, with the id the provider has', async () => {
-        /* The positive twin of the tripwire below: the hold path is live, the held answer reaches the
-         * integration and dmi-api, and the order is found at both ends by its pet's name. */
-        const name = petName('Heldtwin')
-        const startedAt = Date.now()
-        const { result: response, fault } = await withFault(
-          { key: 'placeOrder', fault: 'hold', delayMs: HOLD_UNDER_MS },
-          async () => await org.api.post('/orders', placementFor(name, { requisitionId: true }), { autoSubmitOrder: true }),
-        )
-        const tookMs = Date.now() - startedAt
-
-        expect(fired(fault)).toEqual({ hits: 1, outcomes: ['answered'] })
-        const atAntech = await atAntechFor(name)
-        expect(atAntech.map((order) => order.kind)).toEqual(['order'])
-        expect({
-          httpStatus: response.status,
-          status: response.body?.status,
-          externalId: response.body?.externalId,
-          waitedForTheHold: tookMs >= HOLD_UNDER_MS,
-        }).toEqual({ httpStatus: 201, status: 'SUBMITTED', externalId: atAntech[0].clinicAccessionId, waitedForTheHold: true })
-        expect(await dmiOrdersFor(name)).toEqual([{ status: 'SUBMITTED', externalId: atAntech[0].clinicAccessionId }])
-      }, HOLD_UNDER_MS + 30_000)
-
-      tripwire('dmi-api#365', 'an order the provider created after dmi-api stopped waiting ends with the provider\'s id and SUBMITTED, never a bare ERROR', async () => {
-        /* EXPECTED (nominal-systems/dmi-api#365's acceptance criteria): an engine RPC that times out
-         * while the provider does create the order leaves dmi-api with the provider's order id on it
-         * and the order in a correct state, never a bare ERROR with no ids: every dmi order for it
-         * SUBMITTED, as the provider has it, with the provider's id. ACTUAL: dmi-api answers the
-         * placement 504 and records the order ERROR with no external id; the engine's late answer is
-         * discarded. The provider's order reaches dmi-api only through the orders poll, which cannot
-         * match it to an order with no id and records it as an order of its own (the race in this
-         * describe's comment), so dmi-api holds that one, SUBMITTED, beside the ERROR.
-         *
-         * Held for the engine timeout and 3 s, then answered; the test waits for the answer to go out
-         * before it disarms (disarming would destroy it), and then gives dmi-api a few polls to put
-         * things right. The test before this one is its positive twin. */
-        if (HOLD_PAST_MS >= HTTP_TIMEOUT_MS) {
-          throw new Error(`ENGINE_RESPONSE_TIMEOUT (${engineTimeoutMs} ms) leaves no room for a hold the integration outwaits`)
-        }
-        const name = petName('Heldtrip')
-        const { result: response } = await withFault(
-          { key: 'placeOrder', fault: 'hold', delayMs: HOLD_PAST_MS },
-          async () => {
-            const placed = await org.api.post('/orders', placementFor(name), { autoSubmitOrder: true })
-            console.log(`[antech-v6-scenario] placement held past the engine timeout -> HTTP ${placed.status}: ${placed.text.slice(0, 300)}`)
-            await pollUntil(
-              async () => await faultOn('placeOrder'),
-              (now) => now?.requests[0]?.outcome === 'answered',
-              HOLD_PAST_MS + 10_000,
-              250,
-            )
-            return placed
-          },
-        )
-        const atAntech = await atAntechFor(name)
-        expect(atAntech.map((order) => order.kind)).toEqual(['order'])
-        const provided = { status: 'SUBMITTED', externalId: atAntech[0].clinicAccessionId }
-        const correct = (orders: Array<{ status: string, externalId: string | null }>): boolean =>
-          orders.length > 0 && orders.every((order) => order.status === provided.status && order.externalId === provided.externalId)
-        const stored = await pollUntil(async () => await dmiOrdersFor(name), correct, NEGATIVE_WAIT_MS, 1_000)
-        console.log(`[antech-v6-scenario] dmi orders for the held placement (POST answered ${response.status}): ${JSON.stringify(stored)}`)
-        expect(stored).toEqual(stored.length > 0 ? stored.map(() => provided) : [provided])
-      }, HOLD_PAST_MS + NEGATIVE_WAIT_MS + 40_000)
+      }, ORDER_ACK_WAIT_MS + POLL_WAIT_MS * 2 + COMPLETION_WAIT_MS * 2 + 30_000)
     })
   })
 
@@ -3907,7 +4375,12 @@ describe('antech-v6 full-stack (Antech V6 mock)', () => {
          * one, and compose would otherwise wait out its 10 s before killing it. */
         await faults.restart(WORKER, 1)
         /* That kill is an exit too (137); the one that matters is the worker's own, once it has
-         * tried every queue (four, each given up on after the engine's 10 s Redis command timeout). */
+         * tried every queue (four, one after another, each given up on after the engine's 10 s
+         * Redis command timeout). That is most of what this test costs, and it is not shortened
+         * here on purpose: the restart policy starts the next worker a fraction of a second after
+         * that exit, usually before Redis is back. Under a timeout shorter than Redis takes to come
+         * back, that worker fails a queue too and exits, and the orders poll then took 60 s to
+         * resume (REDIS_COMMAND_TIMEOUT_MS=2000: 3 runs of 4). */
         exits = await pollUntil(async () => [...watch.codes], (codes) => codes.includes(1), 90_000, 1_000)
       } finally {
         watch.stop()

@@ -229,7 +229,10 @@ export async function composeUp (): Promise<void> {
 
 export async function composeDown (removeVolumes: boolean): Promise<void> {
   const args = [...composeBaseArgs(), 'down']
-  if (removeVolumes) args.push('-v')
+  /* With the volumes, nothing of the stack outlives this, so nothing in it needs a clean stop: killed
+   * at once. The mocks and the engines do not exit on SIGTERM, and compose would otherwise wait out
+   * its 10 s on each before killing it, 10 to 20 s of every run. */
+  if (removeVolumes) args.push('-v', '--timeout', '0')
   await run('docker', args, { cwd: env.harnessRoot, timeoutMs: 120_000 })
 }
 

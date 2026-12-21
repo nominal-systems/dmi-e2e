@@ -183,7 +183,7 @@ remove() {
 
   echo "slot-tree: removing slot $n ($project)"
   local out
-  out=$(docker compose -p "$project" down -v --remove-orphans 2>&1) || die "docker compose -p $project down failed, so nothing was removed:
+  out=$(docker compose -p "$project" down -v --remove-orphans --timeout 0 2>&1) || die "docker compose -p $project down failed, so nothing was removed:
 $out"
   local images
   images=$(docker image ls --format '{{.Repository}}:{{.Tag}}' | grep "^$project-" || true)

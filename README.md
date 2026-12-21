@@ -27,10 +27,13 @@ It imports **nothing** from dmi-api. It talks to a running server over HTTP, and
 assertions that no HTTP route exposes — to MySQL directly via `mysql2`. Two scenarios also reach
 Mongo, via the `mongodb` driver, but only to make one of dmi-api's own writes fail on purpose
 (`src/mongo.ts`). That boundary is the whole point: the harness must survive dmi-api refactors and
-stay reusable as a conformance suite. Two setup steps could go over HTTP and do not, each because
+stay reusable as a conformance suite. Three setup steps could go over HTTP and do not, each because
 the route that exists for it is broken and pinned by a tripwire (see "Tripwires"): the shared
-seeder inserts each user over SQL, because `POST /users` answers 500, and the two engine loops
-insert their provider's reference data, because `POST /admin/refs/sync/<provider>` stores nothing.
+seeder inserts each user over SQL, because `POST /users` answers 500; the two engine loops insert
+their provider's reference data, because `POST /admin/refs/sync/<provider>` stores nothing; and the
+idexx loop's activity-log describe soft-deletes a practice over SQL, because `DELETE /practices/:id`
+answers 404 to the organization that owns the practice
+([dmi-api#437](https://github.com/nominal-systems/dmi-api/issues/437)).
 Everything after that, from login to orders, is real HTTP.
 
 ## Requirements
@@ -70,7 +73,7 @@ That does the whole thing from a clean state:
 5. Run the scenarios, one file at a time (`maxWorkers: 1`): they share one database, one event
    stream and one `seq` counter, and must not race.
 6. Stop dmi-api (and any dmi-api a scenario started again; see "Service control") and
-   `docker compose down -v`.
+   `docker compose down -v --timeout 0`: the stack is deleted, so nothing in it needs a clean stop.
 
 Faster iteration:
 
@@ -342,12 +345,21 @@ engine over MQTT) against a real provider loop. Which loop is picked by `HARNESS
   armed, answering `cleared: false` and `revocation: null` otherwise, so a test whose cleanup runs
   late (after a jest timeout) cannot disarm a later test's revocation; with no id it disarms
   whatever is armed, which only the sweeps after each test do. Disarming makes the refused tokens
-  good again: the integration caches a token for 12 hours in each engine process, and a test that
-  ended with one still held would leave the polls failing for the rest of the run. With it, the
-  loop shows that a placement whose cached token is refused with a 401 logs in again and goes
-  through, and that a refusal answered 500 makes nothing log in; and it pins, as a tripwire, that
-  the two polls do not recover
+  good again: the integration caches a token for 12 hours in each engine process and replaces it
+  early only on a 401, so were that recovery to break, a test that ended with one still held would
+  leave the polls failing for the rest of the run. With it, the loop shows that a placement whose
+  cached token is refused with a 401 logs in again and goes through, that a refusal answered 500
+  makes nothing log in, and that a poll refused with a 401 logs in again and both polls deliver what
+  waited on them
   ([dmi-engine-antech-v6-integration#95](https://github.com/nominal-systems/dmi-engine-antech-v6-integration/issues/95)).
+  The polls can do so only because a failed call's error gets past dmi-engine-common's logging
+  interceptor, since its 1.8.0
+  ([dmi-engine-common#33](https://github.com/nominal-systems/dmi-engine-common/pull/33)); the loop
+  also shows a poll Antech refused in the audit trail, on either feed, with its status and what
+  Antech said. A status poll that got no answer, its connection reset, stalled after its headers or
+  held past the timeout, is there with status 0, and a placement closed with no answer reaches the
+  operator as `["Failed to POST <url>", "socket hang up"]`
+  ([dmi-engine-common#35](https://github.com/nominal-systems/dmi-engine-common/pull/35)).
   Arming an error scenario answers with its `id`, from the same counter (`scenario.id`), and
   `DELETE /__control__/scenarios/<key>?id=<id>` disarms whichever of the key's scenario and
   transport fault is that arming, and nothing else: `cleared` says whether it was the scenario,
@@ -368,11 +380,12 @@ engine over MQTT) against a real provider loop. Which loop is picked by `HARNESS
   The mock also takes transport faults (see "Transport faults in the mocks") on two keys:
   `getStatus`, the status feed, whose labOrder call is the orders poll's first, and `placeOrder`,
   the order endpoint; they are listed as `faults` beside the scenarios and the revocation on
-  `GET /__control__/scenarios`. A status poll held past the integration's 60 s HTTP timeout
-  ([dmi-engine-antech-v6-integration#70](https://github.com/nominal-systems/dmi-engine-antech-v6-integration/pull/70))
-  is given up on at 60 s and asked again within a second (dmi-engine-common's one retry), and an
-  order placed meanwhile is delivered; without the timeout the held answer would simply come late.
-  That test holds the poll 62 s, and is most of what it costs the loop. A placement held past the
+  `GET /__control__/scenarios`. A status poll held past the integration's HTTP timeout
+  ([dmi-engine-antech-v6-integration#70](https://github.com/nominal-systems/dmi-engine-antech-v6-integration/pull/70);
+  `ANTECH_V6_HTTP_TIMEOUT_MS`, 60 s by default and 20 s here) is given up on at the timeout and asked
+  again within a second (dmi-engine-common's one retry), and an order placed meanwhile is delivered;
+  without the timeout the held answer would simply come late. That test holds the poll for the
+  timeout and 2 s. A placement held past the
   10 s dmi-api waits for the engine, which the provider then completes, is a tripwire for
   [dmi-api#365](https://github.com/nominal-systems/dmi-api/issues/365), beside a placement held
   3 s that is placed as usual.
@@ -519,9 +532,12 @@ Redis answers (dmi-engine-idexx-integration#74); after Redis is flushed, dmi-api
 `ensure-integration-status` brings polling back, retrying an integration
 whose engine missed its first attempt (dmi-api#346); and after a broker restart, device lookups and
 order placement get their replies again, at worst after one timeout, including two lookups in flight
-at once (dmi-api#367). Its last test sends dmi-api a SIGTERM with a device lookup held in flight at
-the mock: the lookup gets its answer after dmi-api has stopped taking connections, and dmi-api exits
-within `SHUTDOWN_TIMEOUT_MS` and is started again
+at once (dmi-api#367); and with the broker stopped, an update of a running integration's options and
+one of its provider configuration are each answered 200 within 5 s, as dmi-api answers them without
+waiting for the engine's update event to be published
+([dmi-api#436](https://github.com/nominal-systems/dmi-api/pull/436)). Its last test sends dmi-api a
+SIGTERM with a device lookup held in flight at the mock: the lookup gets its answer after dmi-api has
+stopped taking connections, and dmi-api exits within `SHUTDOWN_TIMEOUT_MS` and is started again
 ([dmi-api#399](https://github.com/nominal-systems/dmi-api/pull/399)). Which way it exits is not
 asserted, and every run so far has had the same one: at the deadline, with code 1, about 10 s after
 the signal, the lookup answered at about 6.9 s. The lookup's keep-alive connection is busy when the
@@ -536,10 +552,10 @@ it → dmi-api writes a report with test results, moves the order to `COMPLETED`
 the same sequence. It never touches a live Antech host. Two things differ from idexx and are worth
 knowing before you run it:
 
-- **It is slower.** The antech integration hardcodes both its Bull poll intervals to 30s
-  (`src/config/configuration.ts`) and exposes no env knob, where idexx's are dialed down to ~3s via
-  `IDEXX_*_POLLING_INTERVAL_MS`. A result can therefore sit for a full interval before the engine
-  picks it up; the scenario budgets whole intervals, so a slow pass is the poll cadence, not a hang.
+- **Its polls are dialled down like idexx's.** The antech integration's Bull poll intervals are 30 s
+  by default (`ANTECH_RESULTS_POLLING_INTERVAL_MS`, `ANTECH_ORDERS_POLLING_INTERVAL_MS`); the
+  harness sets both to 3 s (`HARNESS_ANTECH_V3_POLL_MS`). The scenario's waits are still sized for
+  30 s, so it also closes against an integration that predates those variables, only slower.
 - **Its results are XML**, not JSON, and the mock synthesises a `<LabReport>` document that the real
   `AntechResultMapper` parses. See "The antech-v3 mock" below.
 
@@ -549,8 +565,9 @@ poll picks up a result the scenario seeds at the mock, maps it and pushes it bac
 `FINAL` report, moves the order to `COMPLETED`, and `/events` shows the same sequence. It never
 touches a live Zoetis host. What differs from the other two:
 
-- **It is slow, like antech, and for the same reason**: the zoetis integration hardcodes both Bull
-  poll intervals to 30s (`src/config/configuration.ts`) with no env knob.
+- **Its polls are dialled down, like antech's**: 30 s by default
+  (`ZOETIS_RESULTS_POLLING_INTERVAL_MS`, `ZOETIS_ORDERS_POLLING_INTERVAL_MS`), 3 s in the harness
+  (`HARNESS_ZOETIS_POLL_MS`), with the scenario's waits still sized for 30 s.
 - **Everything is XML in both directions**, and the integration parses it with `xmlbuilder2`'s object
   format — so element *multiplicity* is load-bearing in several places. See "The Zoetis mock" below.
 - **It has two acknowledge channels**, and the scenario asserts both: results ack as a batch, orders
@@ -755,6 +772,7 @@ the integration's own source (`zoetis.service.ts`, `helpers/zoetis-order.helper.
   provider, so an endpoint would be fiction.
 - **Control plane** (`/__control__/*`, host-facing): seed a result, list/inspect received orders, read
   the catalogue, reset, inject error scenarios — the same determinism story as the other two mocks.
+  A scenario armed without `once` holds until `DELETE /__control__/scenarios/<key>` disarms it.
   Two more are Zoetis's own. `POST /__control__/orders/<ref>/cancel` cancels an order as the provider
   would of its own accord, with no call from the practice. Since dmi-api#409, dmi-api leaves alone an
   order delivered in the state it already holds, so the order dmi-api cancels itself only shows that
@@ -772,11 +790,15 @@ image of the same rule: an **empty `<LabResults/>` is not equivalent to an absen
 `getTests` branches on falsiness and `{}` is truthy — so an order with no result yet omits the
 element entirely.
 
-**Errors go back as JSON while every success is XML**, deliberately. The integration's
-`providerErrorMapper` reads `error.response.data.error.context`, which axios only ever produces from a
-JSON body; an XML error body would leave `data` a string and send the mapper down its generic
-fallback, so a rejection test would go red without ever exercising the real branch. Same lesson as the
-Antech `ModelState` envelope.
+**Errors are XML, like every success**: `<error><message context="…">…</message></error>`, the
+dialect the live sandbox answered a duplicate acknowledge (409) and a 404 with. A validation 400 was
+not captured, so the mock's rejections extrapolate the same form. The integration's
+`providerErrorMapper` reads `error.response.data.error.context` and `.message`, which axios only
+produces from a JSON body: an XML body leaves `data` a string, so every provider error takes the
+mapper's generic branch, "A request to <path> failed with <status> status code.", and the rejection
+tests pin that surface. An earlier revision of the mock answered errors in JSON to reach the
+structured branch, at the price of a wire shape the provider never produces. A scenario armed with a
+custom `body` is the one exception: that body goes out as JSON, as given.
 
 **It validates rather than defaults**, for the same reasons the Antech mock does — and one more that
 is specific to this loop. Order placement rejects a missing animal name, species, breed, gender,
@@ -1042,13 +1064,15 @@ defaults are slot 0's: under `HARNESS_SLOT=n` each is 10 × n higher.
 | `HARNESS_ANTECH_V3_UI_BASE_URL` | `http://antech-v3-mock:3000` | antech-v3 only. Antech's web host. A required provider-config option, but only ever string-built into submission/manifest URIs — never fetched. Points at the mock so nothing can leak to a live host. |
 | `HARNESS_ANTECH_V3_PIMS_IDENTIFIER` | `HRN` | antech-v3 only. The 3-4 letter PIMS identifier; only appears in a generated requisition id (the harness supplies its own). |
 | `HARNESS_ANTECH_V3_USERNAME` / `_PASSWORD` / `_CLINIC_ID` | `harness-user` / `harness-pass` / `900001` | antech-v3 only. Dummy integration credentials; the mock never authenticates for real. |
-| `HARNESS_ANTECH_V3_LAB_ID` | `1` | antech-v3 only. dmi-api declares `LabId` as an **integer** provider option and rejects a string, so this stays a number. There is deliberately no antech-v3 poll-interval knob to pair with `HARNESS_IDEXX_POLL_MS`: that integration hardcodes its Bull intervals to 30s. |
+| `HARNESS_ANTECH_V3_LAB_ID` | `1` | antech-v3 only. dmi-api declares `LabId` as an **integer** provider option and rejects a string, so this stays a number. |
+| `HARNESS_ANTECH_V3_POLL_MS` | `3000` | antech-v3 only. The integration's `ANTECH_RESULTS_POLLING_INTERVAL_MS` and `ANTECH_ORDERS_POLLING_INTERVAL_MS` (30 s by default), dialled down so the loop closes quickly. |
 | `HARNESS_ANTECH_V6_MOCK_PORT` | `3015` | antech-v6 only. Host port for the antech-v6 mock (its `/__control__` plane and `/status`). |
 | `HARNESS_ANTECH_V6_MOCK_URL` | `http://$HARNESS_HOST:3015` | antech-v6 only. Host-facing mock base URL the scenario drives. |
 | `HARNESS_ANTECH_V6_BASE_URL` / `_UI_BASE_URL` | `http://antech-v6-mock:3000` | antech-v6 only. Compose-network base URLs stored in the provider config: the integration appends `/Users/v6/Login`, `/LabResults/v6/…` etc. to the first and string-builds a pre-order's `submissionUri` from the second (never fetched). Never point at a live Antech host. |
 | `HARNESS_ANTECH_V6_PIMS_IDENTIFIER` | `HRN` | antech-v6 only. The 3–4 character PIMS identifier the integration requires and builds into generated accession ids. |
 | `HARNESS_ANTECH_V6_USERNAME` / `_PASSWORD` / `_CLINIC_ID` / `_LAB_ID` | `harness-user` / `harness-pass` / `900001` / `1` | antech-v6 only. Dummy integration options; the mock never authenticates for real, but it refuses a clinic it is not provisioned for (`ANTECH_V6_MOCK_CLINIC_ID` on the mock side, same default). `labId` is a **string** here — dmi-api declares it so, unlike classic antech's integer `LabId`. |
 | `HARNESS_ANTECH_V6_POLL_MS` | `3000` | antech-v6 only. The engine's `ANTECH_V6_POLLING_INTERVAL_MS` (60 s by default), dialled down so the loop closes quickly. |
+| `HARNESS_ANTECH_V6_HTTP_TIMEOUT_MS` | `20000` | antech-v6 only. The integration's `ANTECH_V6_HTTP_TIMEOUT_MS` (60 s by default), dialled down so that the test of a status poll held past it takes about 21 s, not 61 s. It has to stay above dmi-api's `ENGINE_RESPONSE_TIMEOUT` plus 3 s (13 s here), the hold of the engine-timeout tests: a test before them goes red otherwise, naming both. Like `HARNESS_IDEXX_REPLICAS`, the test reads it from its own environment. |
 | `HARNESS_WISDOM_PANEL_MOCK_PORT` | `3016` | wisdom-panel only. Host port for the wisdom-panel mock (its `/__control__` plane and `/status`). |
 | `HARNESS_WISDOM_PANEL_MOCK_URL` | `http://$HARNESS_HOST:3016` | wisdom-panel only. Host-facing mock base URL the scenario drives. |
 | `HARNESS_WISDOM_PANEL_BASE_URL` | `http://wisdom-panel-mock:3000` | wisdom-panel only. Compose-network base URL stored in the provider config: the integration appends `/oauth/token`, `/api/v1/kits`, `/api/voyager/pet` etc. Never point at a live Wisdom Panel host. |
@@ -1060,7 +1084,8 @@ defaults are slot 0's: under `HARNESS_SLOT=n` each is 10 × n higher.
 | `HARNESS_ZOETIS_MOCK_URL` | `http://$HARNESS_HOST:3014` | zoetis only. Host-facing mock base URL the scenario drives. |
 | `HARNESS_ZOETIS_BASE_URL` | `http://zoetis-mock:3000` | zoetis only. Compose-network base URL stored in the provider config; the integration appends `/vetsync/v1/<endpoint>` to it. Never point at a live Zoetis host. |
 | `HARNESS_ZOETIS_PARTNER_ID` / `_PARTNER_PASSWORD` | `harness-partner` / `harness-pass` | zoetis only. Dummy provider-**configuration** credentials; the mock never authenticates for real. |
-| `HARNESS_ZOETIS_CLIENT_ID` | `harness-client` | zoetis only. The dummy "FUSE Client ID" **integration** option. The integration joins it to `partnerId` as the HTTP Basic username `partnerId\clientId`, which is why the two live in different places. All four zoetis provider options are declared `string` by dmi-api — unlike antech's `LabId`, none is an integer. There is deliberately no zoetis poll-interval knob, for the same reason as antech. |
+| `HARNESS_ZOETIS_CLIENT_ID` | `harness-client` | zoetis only. The dummy "FUSE Client ID" **integration** option. The integration joins it to `partnerId` as the HTTP Basic username `partnerId\clientId`, which is why the two live in different places. All four zoetis provider options are declared `string` by dmi-api — unlike antech's `LabId`, none is an integer. |
+| `HARNESS_ZOETIS_POLL_MS` | `3000` | zoetis only. The integration's `ZOETIS_RESULTS_POLLING_INTERVAL_MS` and `ZOETIS_ORDERS_POLLING_INTERVAL_MS` (30 s by default), dialled down so the loop closes quickly. |
 | `HARNESS_REDIS_PORT` | `6380` | full-stack only (every loop). Host port for Redis (the integration's Bull queues). |
 | `HARNESS_MANAGE_CONTAINERS` | `1` | `0` to bring your own MySQL/Mongo/ActiveMQ and schema. Start that Mongo with `--setParameter enableTestCommands=1`, as `docker-compose.yml` does: the event-store throttling scenario and the idexx loop arm a failpoint in it. |
 | `HARNESS_MANAGE_APP` | `1` unless `HARNESS_BASE_URL` is set | `0` to bring your own dmi-api. |
@@ -1150,7 +1175,9 @@ scenarios/
   event-store-throttling.e2e.ts an order survives the event store throttling its order:created write
                               (dmi-api#371): the insert and its sequence-counter write are retried,
                               and an event that still fails no longer fails the request
-  engine-failures.e2e.ts      an engine that does not answer is a 504 (devices and refs), not a 404
+  engine-failures.e2e.ts      an engine that does not answer is a 504 (devices and refs), not a 404; an
+                              integration removed while its engine does not answer is still deleted,
+                              and its log names the failed stop (dmi-api#342)
   idexx-full-stack.e2e.ts     the idexx loop (HARNESS_FULL_STACK=1); closes end to end, an order
                               throttled on every event write is still sent to the provider (dmi-api#371),
                               IDEXX calls that time out, reset or stall fail named, and a failed manifest
@@ -1158,20 +1185,38 @@ scenarios/
                               (dmi-engine-idexx-integration#81, #83, #93), and two results polls in
                               flight deliver a batch once (dmi-engine-idexx-integration#88); the loop
                               outlives Redis frozen (dmi-engine-idexx-integration#74) and flushed
-                              (dmi-api#346), the broker restarted (dmi-api#367) and dmi-api stopped
-                              with a request in flight (dmi-api#399); an organization starts and stops
+                              (dmi-api#346), the broker restarted (dmi-api#367), updates answered with
+                              the broker stopped (dmi-api#436) and dmi-api stopped with a request in
+                              flight (dmi-api#399); an organization starts and stops
                               its own integration with its API key, read from the provider's side
-                              (dmi-api#424); and the integration's log names who started, stopped and
-                              deleted it (dmi-api#306)
+                              (dmi-api#424); the integration's log names who started, stopped and
+                              deleted it (dmi-api#306), and who created and updated it, the Admin
+                              API's activity log reads every integration's entries with their practice,
+                              organization and provider, a deleted integration's too, by each of its
+                              filters, and its practice list can include inactive practices
+                              (dmi-api#436); an integration removed from either API cannot be read,
+                              started, listed or ordered through again, and the engine stops polling
+                              for it (dmi-api#342); a report is republished (dmi-api#388), an
+                              audit record the database refuses is stored without its body
+                              (dmi-api#332), the audit count stops at 1,000 (dmi-api#408), and a 401
+                              ends one results poll, not three (dmi-engine-idexx-integration#84)
   antech-v3-full-stack.e2e.ts the antech-v3 loop (HARNESS_FULL_STACK=1 HARNESS_STACK=antech-v3); closes end to end
   zoetis-full-stack.e2e.ts    the zoetis loop (HARNESS_FULL_STACK=1 HARNESS_STACK=zoetis); closes end to end
   antech-v6-full-stack.e2e.ts the antech-v6 loop (HARNESS_FULL_STACK=1 HARNESS_STACK=antech-v6); closes end to end,
                               a result or order the provider redelivers unchanged changes nothing
                               (dmi-api#409), a 503's Retry-After is honoured (dmi-engine-common#27),
-                              a token the provider revokes is replaced at placement, a status poll
-                              held past 60 s is given up on and asked again
+                              a token the provider revokes is replaced, at placement and on both
+                              polls, a poll the provider refuses or never answers is in the audit
+                              trail (dmi-engine-common#33), a status poll held past the HTTP timeout
+                              is given up on and asked again
                               (dmi-engine-antech-v6-integration#70); an engine that cannot reach
-                              Redis at start exits, and recovers once Redis is back (dmi-engine#68)
+                              Redis at start exits, and recovers once Redis is back (dmi-engine#68);
+                              the audit trail filters by accession id in either case (dmi-api#407);
+                              and, each a dmi-engine-antech-v6-integration change: the TRF's PDF is
+                              a stub in the audit trail (#68), the token is cached across polls
+                              (#69), names are fitted to Antech's rules (#92), a failed test guide
+                              leaves IhdMnemonic to decide (#77), and a non-numeric result keeps its
+                              unit (#72, with dmi-api#350)
   wisdom-panel-full-stack.e2e.ts the wisdom-panel loop (HARNESS_FULL_STACK=1 HARNESS_STACK=wisdom-panel); closes
                               end to end, and one order dmi-api cannot save does not cost the rest of its
                               batch (dmi-api#411)

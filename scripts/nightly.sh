@@ -253,7 +253,7 @@ fi
 # npm → jest → the dmi-api child — if it overruns; the compose down afterwards clears its containers.
 run_suite() {
   local suite=$1 rc
-  docker compose down -v --remove-orphans >/dev/null 2>&1 || true
+  docker compose down -v --remove-orphans --timeout 0 >/dev/null 2>&1 || true
   log "== $suite: start"
   set -m
   if [ "$suite" = fast ]; then
@@ -275,7 +275,7 @@ overall=0
 for s in $SUITES; do
   run_suite "$s" || overall=1
 done
-docker compose down -v --remove-orphans >/dev/null 2>&1 || true
+docker compose down -v --remove-orphans --timeout 0 >/dev/null 2>&1 || true
 
 # --- summary -------------------------------------------------------------------------------------
 log "summary:"

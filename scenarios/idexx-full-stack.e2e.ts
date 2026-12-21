@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'crypto'
-import { ApiClient, ApiResponse, expectOk } from '../src/api-client'
+import { ApiClient, ApiResponse, expectOk, Query } from '../src/api-client'
 import { appPortInUse, DmiApiScriptRun, runDmiApiScript, runningDmiApi } from '../src/dmi-api'
 import { appEnv, env } from '../src/env'
 import { clearFailPoints, closeMongo, failInserts } from '../src/mongo'
@@ -18,7 +18,7 @@ import {
   serviceFaults,
   sleep,
 } from '../src/services'
-import { closePool, countOrdersForOrganization } from '../src/sql'
+import { closePool, countOrdersForOrganization, query } from '../src/sql'
 import { tripwire } from '../src/tripwire'
 
 /* Full-system gate for IDEXX (HARNESS_FULL_STACK=1, HARNESS_STACK=idexx — the default):
@@ -383,6 +383,93 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
     })
   })
 
+  describe('an operator republishes a report (nominal-systems/dmi-api#388)', () => {
+    /* `POST /admin/reports/:id/republish` publishes the report as it now stands as a new
+     * `report:updated` event, for a PIMS that lost the first one, and answers with that event. It
+     * refuses a report with no results yet (every order gets an empty one when it is created, and
+     * production never emits one), and a `sourceEventId` that is another report's event. */
+    interface ReportWithResults {
+      status?: string
+      testResultsSet?: Array<{
+        code: string
+        observations?: Array<{ code: string, valueQuantity?: { value?: number, units?: string }, valueString?: string }>
+      }>
+    }
+    /* Each observation as `test/code value units`, sorted: what a PIMS reads off the report. */
+    const resultsOf = (report: ReportWithResults | undefined): string[] =>
+      (report?.testResultsSet ?? [])
+        .flatMap((result) => (result.observations ?? []).map((observation) =>
+          [`${result.code}/${observation.code}`, observation.valueQuantity?.value ?? observation.valueString, observation.valueQuantity?.units]
+            .filter((part) => part != null)
+            .join(' ')))
+        .sort()
+
+    it('a report with results is republished as a new report:updated event the PIMS can read', async () => {
+      const republished = await admin.post(`/admin/reports/${reportId}/republish`, {})
+      expect(republished.status).toBe(201)
+      const answer = republished.body as { eventId: string, seq: number, type: string }
+      expect(answer.type).toBe('report:updated')
+
+      /* The organization's own event stream carries it, for this report, at the seq it answered. */
+      const events = expectOk<{ data: Array<{ _id: string, seq: number, type: string, data?: { reportId?: string, report?: ReportWithResults } }> }>(
+        await org.api.get('/events', { start_seq: answer.seq - 1, limit: 10 }),
+        'read the event stream from the republished event on',
+      ).data
+      const event = events.find((candidate) => candidate.seq === answer.seq)
+      expect({ id: event?._id, type: event?.type, reportId: event?.data?.reportId }).toEqual({
+        id: answer.eventId,
+        type: 'report:updated',
+        reportId,
+      })
+
+      /* And it carries the report as it now stands: its status and results as the report's own route
+       * reads them, so an event published with no results, or from an older copy of the report,
+       * does not pass. */
+      const stored = expectOk<ReportWithResults>(await org.api.get(`/orders/${orderId}/report`), 'read the report')
+      expect(resultsOf(stored).length).toBeGreaterThan(0)
+      expect({ status: event?.data?.report?.status, results: resultsOf(event?.data?.report) }).toEqual({
+        status: stored.status,
+        results: resultsOf(stored),
+      })
+    }, 30_000)
+
+    it('a report with no results is refused with 409, and another report\'s event as the source with 400 where its own is accepted', async () => {
+      const created = expectOk<{ id: string }>(
+        await org.api.post('/orders', refMappedOrderPayload({ testCodes: [{ code: referenceLabCode }] }), { autoSubmitOrder: true }),
+        'place an order that will get no result',
+      )
+      const emptyReport = expectOk<{ id: string }>(
+        await org.api.get(`/orders/${created.id}/report`),
+        'read the empty report',
+      )
+      const noResults = await admin.post(`/admin/reports/${emptyReport.id}/republish`, {})
+      expect({ status: noResults.status, message: noResults.body?.message }).toEqual({
+        status: 409,
+        message: `Report '${emptyReport.id}' has no results yet`,
+      })
+
+      /* The empty report's own `report:created`, offered as the source of the loop's report. */
+      const events = expectOk<{ data: Array<{ _id: string, type: string, data?: { reportId?: string } }> }>(
+        await org.api.get('/events', { start_seq: 0, limit: 1000 }),
+        'list events',
+      ).data
+
+      /* The report's own event as the source is accepted, so the 400 below is about whose event it is. */
+      const ownEvent = events.find((event) => event.type === 'report:updated' && event.data?.reportId === reportId)
+      expect(ownEvent).toBeDefined()
+      const ownSource = await admin.post(`/admin/reports/${reportId}/republish`, { sourceEventId: ownEvent?._id })
+      expect({ status: ownSource.status, type: ownSource.body?.type }).toEqual({ status: 201, type: 'report:updated' })
+
+      const otherReportsEvent = events.find((event) => event.type === 'report:created' && event.data?.reportId === emptyReport.id)
+      expect(otherReportsEvent).toBeDefined()
+      const wrongSource = await admin.post(`/admin/reports/${reportId}/republish`, { sourceEventId: otherReportsEvent?._id })
+      expect({ status: wrongSource.status, message: wrongSource.body?.message }).toEqual({
+        status: 400,
+        message: `Event '${otherReportsEvent?._id}' belongs to another report`,
+      })
+    }, 30_000)
+  })
+
   describe('the device rule, Exclude branch: a reference-lab-only order reaches the provider without a device', () => {
     /* The loop above executes the rule's Include half (an in-house order must carry a device), and
      * there the mock enforces the provider's side too. This is the OTHER half: the integration reads the
@@ -548,6 +635,202 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
       expect(response.status).toBe(502)
       expect(response.body.message).toBe('The engine failed to list devices: Internal server error')
     }, 30_000)
+  })
+
+  describe('the audit trail of IDEXX calls: a refused write, and the capped count (nominal-systems/dmi-api#332, #408)', () => {
+    /* Every IDEXX call the integration does not filter is stored by dmi-api in
+     * `external_requests_v3`, and a device lookup is one such call: the integration does not cache
+     * the device list, so each lookup is one record. dmi-api writes a record when the engine's copy
+     * of the call reaches it, after the call has been answered, and does not wait for the write; a
+     * record of the device lookups above can land late. So these tests look up through an
+     * integration of their own, made here and never started, so that it polls nothing: the records
+     * they read are theirs alone. Each test reads the records made since it started. */
+    const DEVICES_PATH = '/api/v1/ivls/devices'
+    let auditIntegrationId: string
+
+    beforeAll(async () => {
+      const practice = expectOk<{ id: string }>(
+        await org.api.post('/practices', { name: `practice-audit-${randomUUID().slice(0, 8)}` }),
+        'create a practice for the audit tests',
+      )
+      auditIntegrationId = expectOk<{ id: string }>(
+        await org.api.post('/integrations', {
+          practiceId: practice.id,
+          providerConfigurationId: org.providerConfigurationId,
+          integrationOptions: { username: env.idexx.username, password: env.idexx.password, locale: env.idexx.locale },
+        }),
+        'create an integration of their own for the audit tests',
+      ).id
+    }, 30_000)
+
+    afterAll(async () => {
+      /* A test that fails midway must not leave inserts failing: disarm before closing. */
+      try {
+        await clearFailPoints()
+      } finally {
+        await closeMongo()
+      }
+    })
+
+    async function recordsSince (since: Date): Promise<{ total: number, totalCapped: boolean, data: Array<{ _id: string, url: string, status: number }> }> {
+      return expectOk<{ total: number, totalCapped: boolean, data: Array<{ _id: string, url: string, status: number }> }>(
+        await admin.get('/admin/external-requests', {
+          providers: 'idexx',
+          integrationId: auditIntegrationId,
+          startDate: since.toISOString(),
+          page: 1,
+          limit: 200,
+        }),
+        'read the idexx audit trail',
+      )
+    }
+
+    async function lookUpDevices (): Promise<void> {
+      expectOk(await org.api.get(`/providers/idexx/devices?integrationId=${auditIntegrationId}`), 'look up the devices')
+    }
+
+    it('a record the database refuses once is stored again without its body, so the call is still recorded (nominal-systems/dmi-api#332)', async () => {
+      /* One refused insert into `external_requests_v3` (the Mongo failpoint, scoped to that
+       * collection, the throttling code Cosmos answers with). dmi-api logs the failure and stores the
+       * record again without its body. Before #332 it read the error's name, which no longer matched
+       * what the driver throws, and dropped the record with no trace. The refusal goes to the first
+       * insert after the arming, whichever integration's: a late record of the loop's own can take
+       * it, and this test's record is then stored with its body. So it arms again, up to three
+       * times, until the refusal was its own. */
+      let outcome: { refused: number, recorded: number, status?: unknown, hasBody?: boolean } = { refused: 0, recorded: 0 }
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        /* The records of an attempt before have all been read, so they are older than this. */
+        const since = new Date()
+        await failInserts('external_requests_v3', 1)
+        let refused = 0
+        let records: Array<{ _id: string, url: string, status: number }> = []
+        try {
+          await lookUpDevices()
+          records = await pollUntil(
+            async () => (await recordsSince(since)).data.filter((record) => record.url.includes(DEVICES_PATH)),
+            (found) => found.length > 0,
+            10_000,
+            500,
+          )
+        } finally {
+          refused = await clearFailPoints()
+        }
+        const record = records.length === 1
+          ? expectOk<Record<string, unknown>>(await admin.get(`/admin/external-requests/${records[0]._id}`), 'read the record by its id')
+          : undefined
+        outcome = { refused, recorded: records.length, status: record?.status, hasBody: record != null && 'body' in record }
+        if (!(refused === 1 && outcome.hasBody === true)) break
+        console.log(`[idexx-scenario] attempt ${attempt}: the refused write was another record's; arming again`)
+      }
+      expect(outcome).toEqual({ refused: 1, recorded: 1, status: 200, hasBody: false })
+    }, 60_000)
+
+    it('up to 1,000 matching records the total is exact; past 1,000 it stops at 1,000 and says it is capped (nominal-systems/dmi-api#408)', async () => {
+      /* An exact count reads every matching record, which over a busy day exhausted the database's
+       * throughput, so the count stops one past 1,000 and the answer says so. The records are made
+       * here: 1,001 device lookups, in batches, since nothing in the harness writes audit records
+       * by itself. The exact 1,000 needs the window to hold this test's records alone: the
+       * integration is the audit tests' own, and the test before this one read each record it made. */
+      const since = new Date()
+      for (let i = 0; i < 5; i += 1) await lookUpDevices()
+      const few = await pollUntil(
+        async () => await recordsSince(since),
+        (now) => now.data.filter((record) => record.url.includes(DEVICES_PATH)).length >= 5,
+        10_000,
+        500,
+      )
+      expect({ exact: few.total === few.data.length, atLeastFive: few.total >= 5, totalCapped: few.totalCapped }).toEqual({
+        exact: true,
+        atLeastFive: true,
+        totalCapped: false,
+      })
+
+      /* To 1,000 exactly, the most an exact count reports; the next one is past it. */
+      const startedAt = Date.now()
+      const BATCH = 25
+      for (let made = 5; made < 1_000; made += BATCH) {
+        await Promise.all(Array.from({ length: Math.min(BATCH, 1_000 - made) }, async () => await lookUpDevices()))
+      }
+      console.log(`[idexx-scenario] 995 more device lookups took ${Date.now() - startedAt} ms`)
+      const atTheCap = await pollUntil(
+        async () => await recordsSince(since),
+        (now) => now.total >= 1_000,
+        30_000,
+        1_000,
+      )
+      expect({ total: atTheCap.total, totalCapped: atTheCap.totalCapped }).toEqual({ total: 1_000, totalCapped: false })
+
+      await lookUpDevices()
+      const pastIt = await pollUntil(
+        async () => await recordsSince(since),
+        (now) => now.totalCapped,
+        10_000,
+        500,
+      )
+      expect({ total: pastIt.total, totalCapped: pastIt.totalCapped, page: pastIt.data.length }).toEqual({
+        total: 1_000,
+        totalCapped: true,
+        page: 200,
+      })
+    }, 180_000)
+  })
+
+  describe('a 401 from IDEXX ends that poll, and the next poll runs (dmi-engine-idexx-integration#84)', () => {
+    /* Before #84 a refused poll was asked twice more, five and then ten seconds later, as any failed
+     * poll is. A 401 or 403 cannot be cured by asking again, so since #84 a poll refused with one ends
+     * there; the polls go on, and the next tick asks again. The mock's standing 401 on the results poll counts the
+     * calls it answers, and its disarm reports the count. */
+    it('a standing 401 on the results poll is met once per tick, not three times, and the poll after it is answered', async () => {
+      const pollMs = Number(process.env.HARNESS_IDEXX_POLL_MS || 3_000)
+      const WINDOW_MS = pollMs * 8
+      expectOk(
+        await mock.post('/__control__/scenarios', {
+          key: 'resultsLatest',
+          status: 401,
+          body: { errors: [{ errorCode: 'UNAUTHORIZED', message: 'invalid credentials' }] },
+        }),
+        'arm a standing 401 on the results poll',
+      )
+      let disarmed: { scenario: { hits: number } | null } = { scenario: null }
+      try {
+        await sleep(WINDOW_MS)
+      } finally {
+        disarmed = expectOk<{ scenario: { hits: number } | null }>(
+          await mock.delete('/__control__/scenarios/resultsLatest'),
+          'disarm the results poll\'s 401',
+        )
+      }
+      /* One call per tick, and a tick may straddle each end of the window. Three attempts per tick
+       * would be about twice that by the end of it. */
+      const ticks = Math.ceil(WINDOW_MS / pollMs)
+      const hits = disarmed.scenario?.hits ?? 0
+      console.log(`[idexx-scenario] a standing 401 on the results poll answered ${hits} calls in ${WINDOW_MS} ms (${ticks} ticks)`)
+      expect({ hits, polled: hits >= 3, oncePerTick: hits <= ticks + 2 }).toEqual({ hits, polled: true, oncePerTick: true })
+
+      /* The next poll runs and is answered: a one-shot empty answer, armed now, is taken. Disarmed in
+       * the `finally` if it never is. */
+      expectOk(
+        await mock.post('/__control__/scenarios', {
+          key: 'resultsLatest',
+          status: 200,
+          body: { count: 0, hasMoreResults: false, results: [], timestamp: new Date().toISOString() },
+          once: true,
+        }),
+        'arm a one-shot empty answer on the next results poll',
+      )
+      let stillArmed: unknown
+      try {
+        stillArmed = (await pollUntil(
+          async () => expectOk<{ scenarios: Record<string, unknown> }>(await mock.get('/__control__/scenarios'), 'list what is armed'),
+          (now) => now.scenarios.resultsLatest === undefined,
+          pollMs * 4,
+          250,
+        )).scenarios.resultsLatest
+      } finally {
+        await mock.delete('/__control__/scenarios/resultsLatest').catch(() => undefined)
+      }
+      expect({ nextPollAnswered: stillArmed === undefined }).toEqual({ nextPollAnswered: true })
+    }, 60_000)
   })
 
   /* ---- dmi-api#334 guards ----
@@ -1446,8 +1729,8 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
    * removes them. Each step is read from the provider's side: the integration is given an IDEXX
    * username of its own, and the mock counts the polls that carry it (GET /__control__/polls).
    *
-   * AT THE END OF THE FILE ON PURPOSE, with the log block after it. The mock serves one results feed
-   * to every account, so while this integration runs it would fetch and confirm a result another
+   * AT THE END OF THE FILE ON PURPOSE, with the two log blocks and the dmi-api#342 block after it. The mock serves one
+   * results feed to every account, so while this integration runs it would fetch and confirm a result another
    * test seeded, and the overlap test above counts every results poll that reaches the mock. Nothing
    * here seeds a result, and the integration is stopped before the file ends. */
   describe('an organization starts and stops its own integration with its API key (dmi-api#424)', () => {
@@ -1612,15 +1895,17 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
   })
 
   /* dmi-api#306: every start, stop, restart and delete of an integration is logged with who asked for it, and the
-   * Admin API reads the log back newest first (GET /admin/integrations/:id/log). The integration is started with the
-   * organization's key, then stopped and started again from the Admin API: newest first, the log must name the admin
-   * (`Admin`, the jwt strategy's subject) twice and then the organization. The sequence does not read the same both
-   * ways, so a log served oldest first fails on its entries, not only on their times. A start that finds the
-   * integration running asks nothing of the engine and must add nothing, from either API. A restart is one entry,
-   * and a delete with the organization's provider configuration is recorded too. (The integration's own delete,
-   * DELETE /integrations/:id, is covered by dmi-api's unit tests.)
+   * Admin API reads the log back newest first (GET /admin/integrations/:id/log). Since nominal-systems/dmi-api#436 its
+   * create is logged too, by the organization that created it, so a new integration's log holds one entry and every
+   * count below includes it. The integration is started with the organization's key, then stopped and started again
+   * from the Admin API: newest first, the log must name the admin (`Admin`, the jwt strategy's subject) twice, then
+   * the organization's start, then its create. The sequence does not read the same both ways, so a log served oldest
+   * first fails on its entries, not only on their times. A start that finds the integration running asks nothing of
+   * the engine and must add nothing, from either API. A restart is one entry, and a delete with the organization's
+   * provider configuration is recorded too. (The integration's own delete, from either API, is the dmi-api#342 block,
+   * last in this describe. Its updates, which nominal-systems/dmi-api#436 also logs, are the next describe's.)
    *
-   * Last in the file, for the reason the block above is: its integration polls the mock while it runs. */
+   * Late in the file, for the reason the block above is: its integration polls the mock while it runs. */
   describe('an integration\'s log names who started and stopped it, newest first (dmi-api#306)', () => {
     let owner: SeededOrg
     let organizationName: string
@@ -1663,11 +1948,15 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
       }
     })
 
-    it('a new integration has an empty log', async () => {
-      expect(await readLog()).toMatchObject({ total: 0, data: [] })
+    it("a new integration's log holds one entry: its create, by the organization", async () => {
+      const log = await readLog()
+      expect({ total: log.total, entries: log.data.map(summary) }).toEqual({
+        total: 1,
+        entries: [{ action: 'create', actorType: 'organization', actor: organizationName, error: null }],
+      })
     })
 
-    it('start (organization key), stop and start (Admin API): three entries, newest first, each with its actor', async () => {
+    it('start (organization key), stop and start (Admin API): three entries after the create, newest first, each with its actor', async () => {
       const steps: Array<[string, ApiClient, string, { ok: string }]> = [
         ['organization start', owner.api, `/integrations/${owner.integrationId}/start`, { ok: 'Integration started' }],
         ['admin stop', admin, `/admin/integrations/${owner.integrationId}/stop`, { ok: 'Integration stopped' }],
@@ -1684,11 +1973,12 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
         total: log.total,
         entries: log.data.map(summary),
       }).toEqual({
-        total: 3,
+        total: 4,
         entries: [
           { action: 'start', actorType: 'admin', actor: 'Admin', error: null },
           { action: 'stop', actorType: 'admin', actor: 'Admin', error: null },
           { action: 'start', actorType: 'organization', actor: organizationName, error: null },
+          { action: 'create', actorType: 'organization', actor: organizationName, error: null },
         ],
       })
       const times = log.data.map((entry) => Date.parse(entry.createdAt))
@@ -1708,7 +1998,7 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
           body: { ok: 'Integration is already running' },
         })
       }
-      expect((await readLog()).total).toBe(3)
+      expect((await readLog()).total).toBe(4)
     })
 
     /* A restart stops the integration and starts it again, but it is one action by one person: one entry. */
@@ -1721,7 +2011,7 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
 
       const log = await readLog()
       expect({ total: log.total, newest: summary(log.data[0]) }).toEqual({
-        total: 4,
+        total: 5,
         newest: { action: 'restart', actorType: 'admin', actor: 'Admin', error: null },
       })
     }, 60_000)
@@ -1740,7 +2030,7 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
         total: log.total,
         newest: log.data.slice(0, 2).map(summary),
       }).toEqual({
-        total: 6,
+        total: 7,
         newest: [
           { action: 'delete', actorType: 'organization', actor: organizationName, error: null },
           { action: 'stop', actorType: 'organization', actor: organizationName, error: null },
@@ -1754,7 +2044,7 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
       const all = await readLog()
       const second = await readLog({ page: 2, limit: 2 })
       expect({ total: second.total, page: second.page, limit: second.limit, ids: second.data.map((entry) => entry.id) })
-        .toEqual({ total: 6, page: 2, limit: 2, ids: all.data.slice(2, 4).map((entry) => entry.id) })
+        .toEqual({ total: 7, page: 2, limit: 2, ids: all.data.slice(2, 4).map((entry) => entry.id) })
 
       const missing = await admin.get(`/admin/integrations/${randomUUID()}/log`)
       expect({ status: missing.status, message: missing.body?.message }).toEqual({
@@ -1762,6 +2052,835 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
         message: 'The integration was not found',
       })
     })
+  })
+
+  /* nominal-systems/dmi-api#436 (nominal-systems/dmi-api#435): an integration's create and its updates join its log,
+   * and the Admin API reads every integration's log at once, newest first, each entry with the integration's
+   * practice, organization and provider (GET /admin/activity-log), deleted integrations included; and its practice
+   * list can include practices with no running integration (GET /admin/practices?includeInactive=true).
+   *
+   * Two organizations of its own. A has an idexx integration: created, updated with the organization's key and from
+   * the Admin API while it is NEW, started with the key, updated both ways again while it RUNS, and stopped from the
+   * Admin API. B has an integration of dmi-api's `demo` provider, which no engine here serves: the Admin API's start
+   * gets no answer within ENGINE_RESPONSE_TIMEOUT, which the log records as an error, and B's provider configuration
+   * and practice are then deleted. So the two differ in provider, actions, actor types, result and whether they are
+   * deleted, and each filter has the other organization's entries to drop. The log is global and every test in the
+   * run adds to it, so the filters are read within these two organizations (organizations=A,B), but for the ones
+   * that select an integration, a practice or an actor by themselves.
+   *
+   * The organizations' names are the actors their entries record. A's carries the two LIKE wildcards and the escape
+   * character of the actor filter (`LIKE … ESCAPE '!'`); B's is what A's would match if they were not escaped: `_`
+   * one character, `%` any run of them, `!d` an escaped `d`.
+   *
+   * After the dmi-api#306 block, for the reason it is late in the file: A's integration polls the mock while it runs
+   * (an IDEXX username of its own, and nothing here seeds a result). */
+  describe('an integration\'s updates are logged, and the activity log reads every integration\'s log with its context (nominal-systems/dmi-api#436)', () => {
+    /* This run's, in both names and A's IDEXX username, so a warm rerun (HARNESS_KEEP_UP) matches nothing of a
+     * previous run's. */
+    const run = randomUUID().slice(0, 8)
+    const actorFragment = `${run}-a_b%c!d`
+    const nameA = `activity-${actorFragment}`
+    const nameB = `activity-${run}-aXbYYcd`
+    const integrationOptionsA = { username: `activity-${run}`, password: env.idexx.password, locale: env.idexx.locale }
+    /* The integration's poll interval, as docker-compose.yml reads it (see the #88 describe above). */
+    const pollMs = Number(process.env.HARNESS_IDEXX_POLL_MS || 3_000)
+    let a: SeededOrg
+    let b: SeededOrg
+    let practiceNameA: string
+    let practiceNameB: string
+
+    interface Named { id: string, name: string }
+    interface Context { organization: Named | null, practice: Named | null, providerId: string | null, deleted: boolean }
+    /* An entry as the integration's own log returns it, and as the activity log does, with what it is about. */
+    interface LogEntry { id: number, createdAt: string, action: string, actorType: string, actor: string, error: string | null }
+    interface ActivityEntry extends LogEntry { resourceType: string, resourceId: string, context: Context }
+    interface ActivityPage { total: number, page: number, limit: number, data: ActivityEntry[] }
+    interface Step { action: string, actorType: string, actor: string, error: string | null }
+
+    const readActivity = async (query: Query): Promise<ActivityPage> =>
+      expectOk<ActivityPage>(await admin.get('/admin/activity-log', query), `read the activity log with ${JSON.stringify(query)}`)
+    /* Within the two organizations, and on one page. */
+    const ofBoth = (query: Query = {}): Query => ({ organizations: `${a.organizationId},${b.organizationId}`, limit: 50, ...query })
+    const step = ({ action, actorType, actor, error }: LogEntry): Step => ({ action, actorType, actor, error })
+    const contextOf = (org: 'a' | 'b'): Context => org === 'a'
+      ? { organization: { id: a.organizationId, name: nameA }, practice: { id: a.practiceId, name: practiceNameA }, providerId: 'idexx', deleted: false }
+      : { organization: { id: b.organizationId, name: nameB }, practice: { id: b.practiceId, name: practiceNameB }, providerId: 'demo', deleted: true }
+    /* What each organization did, oldest first, as its entries must read. B's start's error is what dmi-api writes for
+     * an engine that does not answer: the start's message, and the reason its MQTT client gave. */
+    const stepsOf = (org: 'a' | 'b'): Step[] => {
+      const byA = { actorType: 'organization', actor: nameA, error: null }
+      const byB = { actorType: 'organization', actor: nameB, error: null }
+      const byAdmin = { actorType: 'admin', actor: 'Admin', error: null }
+      return org === 'a'
+        ? [
+            { action: 'create', ...byA },
+            { action: 'update', ...byA },
+            { action: 'update', ...byAdmin },
+            { action: 'start', ...byA },
+            { action: 'update', ...byA },
+            { action: 'update', ...byAdmin },
+            { action: 'stop', ...byAdmin },
+          ]
+        : [
+            { action: 'create', ...byB },
+            { action: 'start', ...byAdmin, error: `Error starting integration ${b.integrationId}: The engine did not respond in time` },
+            { action: 'delete', ...byB },
+          ]
+    }
+    /* Both organizations' entries, newest first: A's create, B's create (both in beforeAll), A's six steps, B's two. */
+    const bothNewestFirst = (): Array<Step & { org: 'a' | 'b' }> => {
+      const [createA, ...restA] = stepsOf('a').map((entry) => ({ ...entry, org: 'a' as const }))
+      const [createB, ...restB] = stepsOf('b').map((entry) => ({ ...entry, org: 'b' as const }))
+      return [createA, createB, ...restA, ...restB].reverse()
+    }
+
+    beforeAll(async () => {
+      const root = ApiClient.create()
+      a = await seedOrganization(root, 'idexx-activity-a', {
+        organizationName: nameA,
+        providerId: 'idexx',
+        configuration: {
+          orderingBaseUrl: env.idexx.orderingBaseUrl,
+          resultBaseUrl: env.idexx.resultBaseUrl,
+          'X-Pims-Id': env.idexx.pimsId,
+          'X-Pims-Version': env.idexx.pimsVersion,
+        },
+        integrationOptions: integrationOptionsA,
+      })
+      /* dmi-api's `demo` provider, as the fast suite seeds it: no engine here subscribes to its topics. */
+      b = await seedOrganization(root, 'idexx-activity-b', { organizationName: nameB })
+      practiceNameA = expectOk<{ name: string }>(await a.api.get(`/practices/${a.practiceId}`), 'read practice A').name
+      practiceNameB = expectOk<{ name: string }>(await b.api.get(`/practices/${b.practiceId}`), 'read practice B').name
+    }, 60_000)
+
+    afterAll(async () => {
+      /* With the Admin API, as the blocks above do: A is stopped by a test, which may have failed before. */
+      if (admin != null && a?.integrationId != null) {
+        await admin.post(`/admin/integrations/${a.integrationId}/stop`).catch(() => undefined)
+      }
+    })
+
+    it('creating an integration logs its create, by the organization that created it', async () => {
+      for (const [org, seeded] of [['a', a], ['b', b]] as Array<['a' | 'b', SeededOrg]>) {
+        const log = await readActivity({ integrationId: seeded.integrationId })
+        expect({ org, total: log.total, entries: log.data.map(step) }).toEqual({ org, total: 1, entries: stepsOf(org).slice(0, 1) })
+      }
+    })
+
+    /* dmi-api tells the engine of an update only while the integration runs (IntegrationsService.updateJobs); either
+     * way the update is one entry, by whoever sent it: the organization by its name, the admin by the jwt strategy's
+     * subject. An update the engine did not fail carries no error.
+     *
+     * dmi-api does not wait for the engine to handle an update, and the engine's two replicas take its messages in
+     * turn. So a stop sent right after one could remove the polling jobs before the update adds them again, and A
+     * would poll on while dmi-api has it STOPPED, taking the results the service-control describe below seeds (the
+     * mock serves one results feed to every account). Each step the engine acts on therefore has a username of its
+     * own, and the next step waits until the mock has been polled with it on both channels: the engine adds the orders
+     * poll last, so it is done with that step. That also shows that an update reaches a running integration's polls. */
+    it("the organization's PATCH /integrations/:id and the admin's PATCH /admin/integrations/:id are each logged as an update, by who sent it, while the integration is NEW and while it runs", async () => {
+      const optionsAs = (username: string): object => ({ integrationOptions: { ...integrationOptionsA, username } })
+      const started = integrationOptionsA.username
+      const byOrganization = `${started}-organization`
+      const byAdmin = `${started}-admin`
+      const polledAs = async (username: string): Promise<boolean> => {
+        const polls = async (): Promise<{ results: number, orders: number }> =>
+          expectOk<{ polls: Record<string, { results: number, orders: number }> }>(await mock.get('/__control__/polls'), 'read the mock poll counts')
+            .polls[username] ?? { results: 0, orders: 0 }
+        const both = ({ results, orders }: { results: number, orders: number }): boolean => results > 0 && orders > 0
+        return both(await pollUntil(polls, both, 4 * pollMs + 10_000, 250))
+      }
+      const statusOf = async (): Promise<string> =>
+        expectOk<{ status: string }>(await a.api.get(`/integrations/${a.integrationId}`), 'read integration A').status
+      /* The last of each: the username the engine polls with once it is done with the step. */
+      const steps: Array<[string, () => Promise<ApiResponse>, number, string?]> = [
+        ['organization update, NEW', async () => await a.api.patch(`/integrations/${a.integrationId}`, optionsAs(started)), 200],
+        ['admin update, NEW', async () => await admin.patch(`/admin/integrations/${a.integrationId}`, optionsAs(started)), 200],
+        ['organization start', async () => await a.api.post(`/integrations/${a.integrationId}/start`), 201, started],
+        ['organization update, RUNNING', async () => await a.api.patch(`/integrations/${a.integrationId}`, optionsAs(byOrganization)), 200, byOrganization],
+        ['admin update, RUNNING', async () => await admin.patch(`/admin/integrations/${a.integrationId}`, optionsAs(byAdmin)), 200, byAdmin],
+        ['admin stop', async () => await admin.post(`/admin/integrations/${a.integrationId}/stop`), 201],
+      ]
+      const seen: Array<{ step: string, integration: string, pollingJobs: number }> = []
+      for (const [name, send, status, username] of steps) {
+        const response = await send()
+        expect({ step: name, status: response.status }).toEqual({ step: name, status })
+        if (username != null) expect({ step: name, polledAs: username, polled: await polledAs(username) }).toEqual({ step: name, polledAs: username, polled: true })
+        seen.push({ step: name, integration: await statusOf(), pollingJobs: (await repeatableJobsNaming(a.integrationId)).length })
+      }
+      /* The updates went to an integration in the status their names say, and the stop left nothing polling. */
+      expect(seen).toEqual([
+        { step: 'organization update, NEW', integration: 'NEW', pollingJobs: 0 },
+        { step: 'admin update, NEW', integration: 'NEW', pollingJobs: 0 },
+        { step: 'organization start', integration: 'RUNNING', pollingJobs: 2 },
+        { step: 'organization update, RUNNING', integration: 'RUNNING', pollingJobs: 2 },
+        { step: 'admin update, RUNNING', integration: 'RUNNING', pollingJobs: 2 },
+        { step: 'admin stop', integration: 'STOPPED', pollingJobs: 0 },
+      ])
+
+      const log = expectOk<{ total: number, data: LogEntry[] }>(
+        await admin.get(`/admin/integrations/${a.integrationId}/log`, { limit: 50 }),
+        'read the log of integration A',
+      )
+      console.log(`[idexx-scenario] integration A's log -> ${JSON.stringify(log)}`)
+      expect({ total: log.total, entries: log.data.map(step) }).toEqual({ total: 7, entries: [...stepsOf('a')].reverse() })
+    }, 3 * (4 * pollMs + 10_000) + 60_000)
+
+    /* The engine timeout is the loop's (ENGINE_RESPONSE_TIMEOUT, 10 s): the start fails then, and its entry carries the
+     * error dmi-api answers with. Deleting a provider configuration soft-deletes its integrations and logs their
+     * delete (dmi-api#306). The practice is soft-deleted as well, so that all three rows the activity log joins for
+     * B's entries are deleted ones. That is done in MySQL, as the practice delete does it (`deletedAt`), because the
+     * organization's route for it, DELETE /practices/:id, answers 404 "The practice doesn't exist" to the
+     * organization that owns the practice (nominal-systems/dmi-api#437, pinned by the tripwires at the end of this
+     * describe). */
+    it("an admin start no engine answers is logged with its error; deleting B's provider configuration logs the delete", async () => {
+      const started = await admin.post(`/admin/integrations/${b.integrationId}/start`)
+      expect({ status: started.status, body: started.body }).toEqual({
+        status: 400,
+        body: { error: `Error starting integration ${b.integrationId}` },
+      })
+      const deletedConfiguration = await b.api.delete(`/providers/demo/configurations/${b.providerConfigurationId}`)
+      const deletedPractice = await query<any>('UPDATE `practice` SET `deletedAt` = CURRENT_TIMESTAMP(6) WHERE `id` = ? AND `deletedAt` IS NULL', [b.practiceId])
+      expect({
+        configuration: deletedConfiguration.status,
+        practicesDeleted: (deletedPractice as unknown as { affectedRows: number }).affectedRows,
+      }).toEqual({ configuration: 204, practicesDeleted: 1 })
+
+      const log = expectOk<{ total: number, data: LogEntry[] }>(
+        await admin.get(`/admin/integrations/${b.integrationId}/log`, { limit: 50 }),
+        'read the log of integration B',
+      )
+      console.log(`[idexx-scenario] integration B's log -> ${JSON.stringify(log)}`)
+      expect({ total: log.total, entries: log.data.map(step) }).toEqual({ total: 3, entries: [...stepsOf('b')].reverse() })
+    }, 60_000)
+
+    it("the activity log lists both organizations' entries newest first, each whole: the integration, its practice, organization and provider", async () => {
+      const page = await readActivity(ofBoth())
+      console.log(`[idexx-scenario] activity log of A and B -> ${JSON.stringify(page)}`)
+      const expected = bothNewestFirst().map(({ org, ...entry }) => ({
+        id: expect.any(Number),
+        createdAt: expect.any(String),
+        resourceType: 'integration',
+        resourceId: org === 'a' ? a.integrationId : b.integrationId,
+        ...entry,
+        context: contextOf(org),
+      }))
+      expect({ total: page.total, page: page.page, limit: page.limit, data: page.data }).toEqual({ total: 10, page: 1, limit: 50, data: expected })
+      /* Newest first by its time, and every time within a few minutes of now, not ahead of it either. */
+      const times = page.data.map((entry) => Date.parse(entry.createdAt))
+      expect({
+        everyTimeRecent: times.every((time) => Number.isFinite(time) && Math.abs(Date.now() - time) < 10 * 60_000),
+        newestFirst: times.every((time, index) => index === 0 || time <= times[index - 1]),
+      }).toEqual({ everyTimeRecent: true, newestFirst: true })
+    })
+
+    /* The point of nominal-systems/dmi-api#435's first gap: a deleted integration leaves the Integrations table, and its
+     * log stays readable here with the practice, organization and provider it had, though all three rows are deleted
+     * ones (the joins are made with withDeleted()). */
+    it("a deleted integration's entries keep their practice, organization and provider, and say deleted: true", async () => {
+      for (const [org, seeded] of [['b', b], ['a', a]] as Array<['a' | 'b', SeededOrg]>) {
+        const page = await readActivity({ integrationId: seeded.integrationId })
+        expect({ org, contexts: page.data.map((entry) => entry.context) }).toEqual({
+          org,
+          contexts: stepsOf(org).map(() => contextOf(org)),
+        })
+      }
+    })
+
+    it("each filter keeps exactly the entries it matches, and drops the other organization's", async () => {
+      const all = bothNewestFirst()
+      const where = (keep: (entry: Step & { org: 'a' | 'b' }) => boolean): Array<Step & { org: 'a' | 'b' }> => all.filter(keep)
+      const cases: Array<[string, Query, Array<Step & { org: 'a' | 'b' }>]> = [
+        ['organizations=A', { organizations: a.organizationId, limit: 50 }, where(({ org }) => org === 'a')],
+        ['organizations=B', { organizations: b.organizationId, limit: 50 }, where(({ org }) => org === 'b')],
+        ['practices=A', { practices: a.practiceId, limit: 50 }, where(({ org }) => org === 'a')],
+        ['practices=B (deleted)', { practices: b.practiceId, limit: 50 }, where(({ org }) => org === 'b')],
+        ['integrationId=A', { integrationId: a.integrationId, limit: 50 }, where(({ org }) => org === 'a')],
+        ['providers=idexx', ofBoth({ providers: 'idexx' }), where(({ org }) => org === 'a')],
+        ['providers=demo', ofBoth({ providers: 'demo' }), where(({ org }) => org === 'b')],
+        ['actions=update', ofBoth({ actions: 'update' }), where(({ action }) => action === 'update')],
+        ['actions=start,delete', ofBoth({ actions: 'start,delete' }), where(({ action }) => action === 'start' || action === 'delete')],
+        ['actorTypes=admin', ofBoth({ actorTypes: 'admin' }), where(({ actorType }) => actorType === 'admin')],
+        ['actorTypes=organization', ofBoth({ actorTypes: 'organization' }), where(({ actorType }) => actorType === 'organization')],
+        ['result=error', ofBoth({ result: 'error' }), where(({ error }) => error !== null)],
+        ['result=ok', ofBoth({ result: 'ok' }), where(({ error }) => error === null)],
+        ['organizations=A, actions=update, actorTypes=admin', { organizations: a.organizationId, actions: 'update', actorTypes: 'admin', limit: 50 },
+          where(({ org, action, actorType }) => org === 'a' && action === 'update' && actorType === 'admin')],
+      ]
+      /* Every case read first and asserted at once, keyed by the filter, so that a failure names each case that
+       * differs, and one filter's regression cannot hide another's. */
+      const received: Record<string, { total: number, entries: Array<Step & { org: string }> }> = {}
+      for (const [filter, query] of cases) {
+        const page = await readActivity(query)
+        received[filter] = {
+          total: page.total,
+          entries: page.data.map((entry) => ({ org: entry.resourceId === a.integrationId ? 'a' : entry.resourceId === b.integrationId ? 'b' : entry.resourceId, ...step(entry) })),
+        }
+      }
+      expect(received).toEqual(Object.fromEntries(cases.map(([filter, , expected]) => [filter, { total: expected.length, entries: expected }])))
+    })
+
+    /* The filter is a substring match (LIKE '%…%'), with the term's own `_`, `%` and `!` escaped by `!`. A's name holds
+     * all three. The first three terms hold one each, so that a filter which escapes two of them is caught by the
+     * third; the last is all of them, across the whole log. B's name matches each term only as an unescaped pattern,
+     * which MySQL is asked first: a filter that did not escape that character would list B's entries. */
+    it('the actor filter matches LIKE wildcards and its escape character as themselves, each of them', async () => {
+      const terms: Array<[string, Query]> = [
+        ['a_b', ofBoth({ actor: 'a_b' })],
+        ['b%c', ofBoth({ actor: 'b%c' })],
+        ['c!d', ofBoth({ actor: 'c!d' })],
+        [actorFragment, { actor: actorFragment, limit: 50 }],
+      ]
+      const unescapedMatchesB: Record<string, boolean> = {}
+      const received: Record<string, unknown> = {}
+      for (const [term, params] of terms) {
+        const [row] = await query<{ b: number }>("SELECT ? LIKE ? ESCAPE '!' AS b", [nameB, `%${term}%`])
+        unescapedMatchesB[term] = Number(row.b) === 1
+        const page = await readActivity(params)
+        received[term] = { total: page.total, entries: page.data.map((entry) => ({ integration: entry.resourceId, ...step(entry) })) }
+      }
+      const every = <T>(value: T): Record<string, T> => Object.fromEntries(terms.map(([term]) => [term, value]))
+      expect(unescapedMatchesB).toEqual(every(true))
+      expect(received).toEqual(every({
+        total: 4,
+        entries: [...stepsOf('a')].reverse().filter(({ actor }) => actor === nameA).map((entry) => ({ integration: a.integrationId, ...entry })),
+      }))
+    })
+
+    it('page 2 is the matching slice of the whole list, a page past the end is empty, and a limit of 100 is taken', async () => {
+      const all = await readActivity(ofBoth())
+      const second = await readActivity(ofBoth({ limit: 3, page: 2 }))
+      const pastTheEnd = await readActivity(ofBoth({ limit: 3, page: 5 }))
+      const hundred = await readActivity(ofBoth({ limit: 100 }))
+      expect({
+        second: { total: second.total, page: second.page, limit: second.limit, ids: second.data.map((entry) => entry.id) },
+        pastTheEnd: { total: pastTheEnd.total, page: pastTheEnd.page, limit: pastTheEnd.limit, data: pastTheEnd.data },
+        hundred: { total: hundred.total, limit: hundred.limit, ids: hundred.data.map((entry) => entry.id) },
+      }).toEqual({
+        second: { total: 10, page: 2, limit: 3, ids: all.data.slice(3, 6).map((entry) => entry.id) },
+        pastTheEnd: { total: 10, page: 5, limit: 3, data: [] },
+        hundred: { total: 10, limit: 100, ids: all.data.map((entry) => entry.id) },
+      })
+    })
+
+    /* The range is bounded as GET /admin/events's is (31 days, and an hour for a change of daylight saving time), and
+     * a page at 100 entries. Half an hour either side of that bound. */
+    it('a range over 31 days and an hour, a start after its end and a limit over 100 are refused with 400, saying why; 31 days and a half-hour are taken', async () => {
+      const now = Date.now()
+      const day = 24 * 60 * 60_000
+      const minute = 60_000
+      const iso = (ms: number): string => new Date(ms).toISOString()
+      const cases: Array<[string, Query]> = [
+        ['31 days and 90 minutes', ofBoth({ startDate: iso(now - 31 * day - 90 * minute), endDate: iso(now) })],
+        ['31 days and 30 minutes', ofBoth({ startDate: iso(now - 31 * day - 30 * minute), endDate: iso(now) })],
+        ['start after end', ofBoth({ startDate: iso(now), endDate: iso(now - day) })],
+        ['limit 101', ofBoth({ limit: 101 })],
+      ]
+      /* dmi-api's error envelope: `errors` lists the reasons, `message` repeats a single one, and a validation failure's
+       * `message` is the exception's generic one. */
+      const answers: Array<{ request: string, status: number, message?: unknown, errors?: unknown }> = []
+      for (const [request, params] of cases) {
+        const response = await admin.get('/admin/activity-log', params)
+        answers.push(response.status === 200
+          ? { request, status: response.status }
+          : { request, status: response.status, message: response.body?.message, errors: response.body?.errors })
+      }
+      expect(answers).toEqual([
+        { request: '31 days and 90 minutes', status: 400, message: 'Date range cannot exceed 31 days', errors: ['Date range cannot exceed 31 days'] },
+        { request: '31 days and 30 minutes', status: 200 },
+        { request: 'start after end', status: 400, message: 'startDate must be before or equal to endDate', errors: ['startDate must be before or equal to endDate'] },
+        { request: 'limit 101', status: 400, message: 'Bad Request Exception', errors: ['limit must not be greater than 100'] },
+      ])
+    })
+
+    it("the activity log refuses a request without an admin token, and an organization's API key is none", async () => {
+      const anonymous = await ApiClient.create().get('/admin/activity-log')
+      const withApiKey = await a.api.get('/admin/activity-log')
+      const refusal = (response: ApiResponse): { status: number, message: unknown, errors: unknown, data: unknown } =>
+        ({ status: response.status, message: response.body?.message, errors: response.body?.errors, data: response.body?.data })
+      expect({ anonymous: refusal(anonymous), withApiKey: refusal(withApiKey) }).toEqual({
+        anonymous: { status: 401, message: 'Unauthorized', errors: ['Unauthorized'], data: undefined },
+        withApiKey: { status: 401, message: 'Unauthorized', errors: ['Unauthorized'], data: undefined },
+      })
+    })
+
+    /* The practice picker of the activity log's filters: by default the Admin API lists only practices with a running
+     * integration, and with includeInactive=true every practice, a deleted one too, without its integrations (whose
+     * options would be decrypted to be served). Only then does it say when a practice was deleted (`deletedAt`). The loop's own practice, whose integration runs, is the one the
+     * default does list. */
+    it('GET /admin/practices?includeInactive=true lists a practice whose integration is stopped and a deleted one, with its deletedAt and without integrations; the default lists neither', async () => {
+      const loopStatus = expectOk<{ status: string }>(await org.api.get(`/integrations/${org.integrationId}`), "read the loop's integration").status
+      expect({ loopIntegration: loopStatus }).toEqual({ loopIntegration: 'RUNNING' })
+
+      const ids = [a.practiceId, b.practiceId, org.practiceId].join(',')
+      const listed = async (params: Query): Promise<{ ids: string[], deletedAt: Record<string, unknown>, text: string, integrations: boolean }> => {
+        const response = await admin.get('/admin/practices', { ids, limit: 50, ...params })
+        const body = expectOk<{ data: Array<{ id: string, deletedAt?: unknown, integrations?: unknown }> }>(response, `list practices with ${JSON.stringify(params)}`)
+        const deletedAt = Object.fromEntries(body.data.map((practice) => [practice.id, 'deletedAt' in practice ? practice.deletedAt : 'absent']))
+        return { ids: body.data.map((practice) => practice.id).sort(), deletedAt, text: response.text, integrations: body.data.some((practice) => practice.integrations !== undefined) }
+      }
+      const byDefault = await listed({})
+      const inactiveToo = await listed({ includeInactive: true })
+      expect({
+        byDefault: byDefault.ids,
+        byDefaultDeletedAt: byDefault.deletedAt,
+        inactiveToo: inactiveToo.ids,
+        inactiveTooDeletedAt: inactiveToo.deletedAt,
+        inactiveTooHasIntegrations: inactiveToo.integrations,
+        inactiveTooHasIntegrationOptions: inactiveToo.text.includes('integrationOptions'),
+      }).toEqual({
+        byDefault: [org.practiceId],
+        byDefaultDeletedAt: { [org.practiceId]: 'absent' },
+        inactiveToo: [a.practiceId, b.practiceId, org.practiceId].sort(),
+        inactiveTooDeletedAt: { [a.practiceId]: null, [b.practiceId]: expect.stringMatching(/^\d{4}-\d\d-\d\dT/), [org.practiceId]: null },
+        inactiveTooHasIntegrations: false,
+        inactiveTooHasIntegrationOptions: false,
+      })
+    })
+
+    /* Without a range the log reads the last 7 days. Two of B's entries are moved back in MySQL, its create by 7 days
+     * and an hour and its start by 7 days less an hour: the default leaves out the first and keeps the second, and a
+     * range back 9 days lists both. After the tests that read B's entries where they were made. */
+    it('by default the log reads the last 7 days: an entry an hour older than that is left out and one an hour younger is not, and a range back 9 days lists both', async () => {
+      const moved: number[] = []
+      for (const [action, hours] of [['create', 7 * 24 + 1], ['start', 7 * 24 - 1]] as Array<[string, number]>) {
+        const result = await query<any>(
+          'UPDATE `integration_log_entry` SET `createdAt` = DATE_SUB(`createdAt`, INTERVAL ? HOUR) WHERE `integrationId` = ? AND `action` = ?',
+          [hours, b.integrationId, action],
+        )
+        moved.push((result as unknown as { affectedRows: number }).affectedRows)
+      }
+      expect(moved).toEqual([1, 1])
+
+      const day = 24 * 60 * 60_000
+      const now = Date.now()
+      const actions = async (params: Query): Promise<string[]> =>
+        (await readActivity({ organizations: b.organizationId, limit: 50, ...params })).data.map((entry) => entry.action)
+      expect({
+        byDefault: await actions({}),
+        backNineDays: await actions({ startDate: new Date(now - 9 * day).toISOString(), endDate: new Date(now).toISOString() }),
+        fromNineToSevenDaysBack: await actions({ startDate: new Date(now - 9 * day).toISOString(), endDate: new Date(now - 7 * day).toISOString() }),
+      }).toEqual({
+        byDefault: ['delete', 'start'],
+        backNineDays: ['delete', 'start', 'create'],
+        fromNineToSevenDaysBack: ['create'],
+      })
+    })
+
+    /* One integration's entries are few, so a read of one (`integrationId`) has neither the 7-day default nor the
+     * 31-day limit: the integration's whole log can be opened from its log in the Admin UI. The dates it is given still
+     * count. It reads B's entries as the test above moved them: `create` 7 days and an hour back, `start` an hour short of 7
+     * days. */
+    it('for one integration the log reads everything: no 7-day default, no 31-day limit, and the dates given still bound it', async () => {
+      const day = 24 * 60 * 60_000
+      const back = (days: number): string => new Date(Date.now() - days * day).toISOString()
+      const actions = async (params: Query): Promise<string[]> =>
+        (await readActivity({ integrationId: b.integrationId, limit: 50, ...params })).data.map((entry) => entry.action)
+      const reversed = await admin.get('/admin/activity-log', { integrationId: b.integrationId, startDate: back(0), endDate: back(1) })
+      expect({
+        noDates: await actions({}),
+        fortyDays: await actions({ startDate: back(40), endDate: back(0) }),
+        onlyStart: await actions({ startDate: back(7) }),
+        onlyEnd: await actions({ endDate: back(7) }),
+        startAfterEnd: { status: reversed.status, message: reversed.body?.message },
+      }).toEqual({
+        noDates: ['delete', 'start', 'create'],
+        fortyDays: ['delete', 'start', 'create'],
+        onlyStart: ['delete', 'start'],
+        onlyEnd: ['create'],
+        startAfterEnd: { status: 400, message: 'startDate must be before or equal to endDate' },
+      })
+    })
+
+    /* nominal-systems/dmi-api#437: the organization's own practice routes that look the practice up by its
+     * organization. PracticesService passes the organization the API-key guard loaded as the condition
+     * (`where: { …, organization }`), and TypeORM 0.3 compares each of its properties, its createdAt and updatedAt
+     * among them: JavaScript dates, in whole milliseconds, against `datetime(6)` columns that keep microseconds. So
+     * the lookup finds nothing: DELETE /practices/:id answers 404 "The practice doesn't exist" to the organization
+     * that owns the practice, and POST /practices takes a name the organization already uses. That is why B's
+     * practice is soft-deleted in MySQL above.
+     *
+     * The tripwires below wait for the fix; this test is their live path: the organization creates a practice of its
+     * own and reads it back, the steps the tripwires start from. The duplicate name comes first, because a practice
+     * that has been deleted no longer holds its name.
+     *
+     * The lookup does find the practice when the organization's timestamps happen to be whole milliseconds (one insert
+     * sets both, so about one run in a thousand), and the tripwires would then report a fix that is not there. So this
+     * test first moves such a createdAt by a microsecond. */
+    const practiceNameC = `practice-activity-${run}-c`
+    let practiceIdC: string
+    it("an organization creates a practice of its own and reads it back (the tripwires' path, nominal-systems/dmi-api#437)", async () => {
+      await query(
+        'UPDATE `organization` SET `createdAt` = `createdAt` + INTERVAL 1 MICROSECOND WHERE `id` = ? AND MICROSECOND(`createdAt`) % 1000 = 0',
+        [a.organizationId],
+      )
+      practiceIdC = expectOk<{ id: string }>(await a.api.post('/practices', { name: practiceNameC }), 'create practice C').id
+      const read = await a.api.get(`/practices/${practiceIdC}`)
+      expect({ status: read.status, name: read.body?.name }).toEqual({ status: 200, name: practiceNameC })
+    })
+
+    tripwire('dmi-api#437', "POST /practices refuses a name the organization already uses, with 409", async () => {
+      const again = await a.api.post('/practices', { name: practiceNameC })
+      expect({ status: again.status, message: again.body?.message }).toEqual({
+        status: 409,
+        message: `A practice with the name "${practiceNameC}" already exists within the organization`,
+      })
+    })
+
+    tripwire('dmi-api#437', "DELETE /practices/:id deletes the organization's own practice: 204, then 404", async () => {
+      const deleted = await a.api.delete(`/practices/${practiceIdC}`)
+      const read = await a.api.get(`/practices/${practiceIdC}`)
+      expect({ deleted: deleted.status, readAfter: read.status }).toEqual({ deleted: 204, readAfter: 404 })
+    })
+  })
+
+  /* dmi-api#342: the Admin UI removes an integration (its Remove action, dmi-api-admin-ui#156) with dmi-api's
+   * DELETE /admin/integrations/:id, which asks the engine to stop the integration, soft-deletes it and writes the delete
+   * to its log. The UI offers it only for a STOPPED or NEW integration, and its confirmation dialog promises what this
+   * block pins from the caller's side: the integration can never be started again, from the Admin API or with the
+   * organization's key (the list's batch start calls the per-integration start route); it is gone from the Admin API's
+   * integrations list and from the organization's GET /integrations; the PIMS is not told, and an order it still sends
+   * through the integration is refused; and the log records the delete with the admin's name. Its orders stay in DMI,
+   * but today the PIMS can neither read nor cancel them: the tripwire at the end (dmi-api#434). Another organization's
+   * key cannot delete an integration that is not its own.
+   *
+   * Three integrations of one organization, each with an IDEXX username of its own, so that the mock's poll counts
+   * (GET /__control__/polls) tell them apart. `removed` polls, takes an order, and is stopped and then removed from the
+   * Admin API, as the UI does it. `running` is removed while it still polls: the route stops it in the engine itself, and
+   * only an integration that is still polling can show that it did. `deleted` is stopped and then deleted with the
+   * organization's own key (DELETE /integrations/:id), the route the PIMS would call to remove one itself. That the admin
+   * route answers 200 when the engine's stop fails, which is why the UI asks for a stop first, is pinned in the fast
+   * suite (engine-failures.e2e.ts), where no engine answers.
+   *
+   * Last in the loop's describe, for the reason the blocks above are: its integrations poll the mock while they run.
+   * Nothing here seeds a result, and each integration is stopped before the block ends. */
+  describe('an integration removed from either API cannot be read, started, listed or ordered through again, and the engine stops polling for it (dmi-api#342)', () => {
+    const pollMs = Number(process.env.HARNESS_IDEXX_POLL_MS || 3_000)
+    /* Unique per run, as in the dmi-api#424 block, so that a warm rerun never counts a previous run's polls. */
+    const run = randomUUID().slice(0, 8)
+    const usernames = { removed: `remove-${run}`, running: `remove-running-${run}`, deleted: `remove-own-${run}` }
+    const notFound = { status: 404, message: 'The integration was not found' }
+    let owner: SeededOrg
+    let organizationName: string
+    let removedId: string
+    let runningId: string
+    let deletedId: string
+    /* The order placed through `removed` before it was removed, and what its results read answered then. */
+    let removedOrderId: string
+    let liveResults: { status: number, message: unknown }
+
+    interface PollCounts { results: number, orders: number }
+    const pollsOf = async (username: string): Promise<PollCounts> => {
+      const { polls } = expectOk<{ polls: Record<string, PollCounts> }>(
+        await mock.get('/__control__/polls'),
+        'read the mock poll counts',
+      )
+      return polls[username] ?? { results: 0, orders: 0 }
+    }
+    const pollsOfBoth = async (): Promise<{ removed: PollCounts, running: PollCounts }> =>
+      ({ removed: await pollsOf(usernames.removed), running: await pollsOf(usernames.running) })
+
+    interface LogEntry { action: string, actorType: string, actor: string, error: string | null }
+    const readLog = async (integrationId: string): Promise<{ total: number, entries: LogEntry[] }> => {
+      const log = expectOk<{ total: number, data: LogEntry[] }>(
+        await admin.get(`/admin/integrations/${integrationId}/log`, { limit: 50 }),
+        'read the integration log',
+      )
+      return { total: log.total, entries: log.data.map(({ action, actorType, actor, error }) => ({ action, actorType, actor, error })) }
+    }
+
+    /* The organization's integrations as each API lists them, by id. */
+    const listed = async (): Promise<{ admin: string[], organization: string[] }> => {
+      const adminList = expectOk<{ data: Array<{ id: string }> }>(
+        await admin.get('/admin/integrations', { organizations: owner.organizationId, limit: 50 }),
+        "list the organization's integrations from the Admin API",
+      )
+      const ownList = expectOk<Array<{ id: string }>>(
+        await owner.api.get('/integrations'),
+        "list the organization's integrations with its key",
+      )
+      return {
+        admin: adminList.data.map((integration) => integration.id).sort(),
+        organization: ownList.map((integration) => integration.id).sort(),
+      }
+    }
+
+    /* An answer as one value, so that a red names the route, its status and its message together. */
+    const answer = (route: string, response: ApiResponse): { route: string, status: number, message: unknown } =>
+      ({ route, status: response.status, message: response.body?.message })
+
+    beforeAll(async () => {
+      const idexxOptions = (username: string): Record<string, unknown> =>
+        ({ username, password: env.idexx.password, locale: env.idexx.locale })
+      owner = await seedOrganization(ApiClient.create(), 'idexx-remove', {
+        providerId: 'idexx',
+        configuration: {
+          orderingBaseUrl: env.idexx.orderingBaseUrl,
+          resultBaseUrl: env.idexx.resultBaseUrl,
+          'X-Pims-Id': env.idexx.pimsId,
+          'X-Pims-Version': env.idexx.pimsVersion,
+        },
+        integrationOptions: idexxOptions(usernames.removed),
+      })
+      removedId = owner.integrationId
+      const another = async (username: string): Promise<string> => expectOk<{ id: string }>(
+        await owner.api.post('/integrations', {
+          practiceId: owner.practiceId,
+          providerConfigurationId: owner.providerConfigurationId,
+          integrationOptions: idexxOptions(username),
+        }),
+        'create another integration',
+      ).id
+      runningId = await another(usernames.running)
+      deletedId = await another(usernames.deleted)
+      organizationName = expectOk<{ name: string }>(
+        await owner.jwt.get(`/organizations/${owner.organizationId}`),
+        'read the organization',
+      ).name
+    }, 60_000)
+
+    afterAll(async () => {
+      /* With the Admin API's forced stop, which finds a deleted integration too, so that an integration still polling
+       * stops with this block and the next describe does not share the mock's results feed with it. It asks the engine
+       * only for an integration not recorded as STOPPED: one whose delete skipped its stop, or whose stop failed, which
+       * leaves the integration RUNNING. For one already STOPPED it answers 201 and asks nothing, so an engine that
+       * answered the stop and kept polling is not ended here; the poll check below is what shows that. */
+      for (const id of [removedId, runningId, deletedId]) {
+        if (admin != null && id != null) {
+          await admin.post(`/admin/integrations/${id}/stop`, undefined, { force: true }).catch(() => undefined)
+        }
+      }
+    })
+
+    it('the organization\'s integrations are listed, two of them poll the provider, and one takes an order', async () => {
+      for (const id of [removedId, runningId]) {
+        const response = await admin.post(`/admin/integrations/${id}/start`)
+        expect({ status: response.status, body: response.body }).toEqual({ status: 201, body: { ok: 'Integration started' } })
+      }
+      const polls = await pollUntil(
+        pollsOfBoth,
+        (counts) => Object.values(counts).every(({ results, orders }) => results > 0 && orders > 0),
+        4 * pollMs + 15_000,
+        500,
+      )
+      console.log(`[idexx-scenario] polls before the removals -> ${JSON.stringify(polls)}`)
+      expect({
+        removed: { resultsPolled: polls.removed.results > 0, ordersPolled: polls.removed.orders > 0 },
+        running: { resultsPolled: polls.running.results > 0, ordersPolled: polls.running.orders > 0 },
+      }).toEqual({
+        removed: { resultsPolled: true, ordersPolled: true },
+        running: { resultsPolled: true, ordersPolled: true },
+      })
+
+      const payload = refMappedOrderPayload({ testCodes: [{ code: serviceCode }], devices: [deviceSerial], integrationId: removedId })
+      const created = expectOk<{ id: string, externalId: string }>(
+        await owner.api.post('/orders', payload),
+        'place an order through the integration to be removed',
+      )
+      removedOrderId = created.id
+      /* IDEXX received it: the positive control for the refused order's lookup below. */
+      const received = expectOk<{ idexxOrderId: string }>(
+        await mock.get(`/__control__/orders/${payload.requisitionId as string}`),
+        'read the order from the mock control plane',
+      )
+      expect(received.idexxOrderId).toBe(created.externalId)
+      /* What the PIMS reads for the order while its integration is live, for the dmi-api#434 tripwire below. */
+      const read = await owner.api.get(`/orders/${removedOrderId}`)
+      const results = await owner.api.get(`/orders/${removedOrderId}/result.json`)
+      liveResults = { status: results.status, message: results.body?.message }
+      console.log(`[idexx-scenario] the order before the removal -> read ${read.status}, results ${JSON.stringify(liveResults)}`)
+      expect(read.status).toBe(200)
+
+      const all = [removedId, runningId, deletedId].sort()
+      expect(await listed()).toEqual({ admin: all, organization: all })
+    }, 4 * pollMs + 60_000)
+
+    /* As the Admin UI does it: a stop, then the delete, which answers 200 with no body. */
+    it('stopped and then removed as the admin: 200, with an empty body', async () => {
+      const stopped = await admin.post(`/admin/integrations/${removedId}/stop`)
+      expect({ status: stopped.status, body: stopped.body }).toEqual({ status: 201, body: { ok: 'Integration stopped' } })
+
+      const removed = await admin.delete(`/admin/integrations/${removedId}`)
+      expect({ status: removed.status, text: removed.text }).toEqual({ status: 200, text: '' })
+    }, 30_000)
+
+    /* "It can never be started again": not from its page (the Admin API's start), not by the list's batch start (the
+     * same route, once per integration), not by a restart, and not with the organization's key. Neither API reads it
+     * either. That the refused starts did not reach the engine is in the poll check below. */
+    it('neither API can read, start or restart it again: 404', async () => {
+      const answers = [
+        answer('admin read', await admin.get(`/admin/integrations/${removedId}`)),
+        answer('admin start', await admin.post(`/admin/integrations/${removedId}/start`)),
+        answer('organization read', await owner.api.get(`/integrations/${removedId}`)),
+        answer('organization start', await owner.api.post(`/integrations/${removedId}/start`)),
+        answer('admin restart', await admin.post(`/admin/integrations/${removedId}/restart`)),
+        answer('organization restart', await owner.api.post(`/integrations/${removedId}/restart`)),
+      ]
+      expect(answers).toEqual(
+        ['admin read', 'admin start', 'organization read', 'organization start', 'admin restart', 'organization restart']
+          .map((route) => ({ route, ...notFound })),
+      )
+    })
+
+    /* The organization's two other integrations are still listed, so an empty or broken list cannot pass for this. */
+    it("it is in neither the Admin API's integrations list nor the organization's", async () => {
+      const left = [runningId, deletedId].sort()
+      expect(await listed()).toEqual({ admin: left, organization: left })
+    })
+
+    /* The PIMS is not told of the removal. An order it still sends through the integration is refused before the
+     * engine is asked, so IDEXX never sees it. */
+    it('an order the PIMS still sends through it is refused with 404, and does not reach IDEXX', async () => {
+      const payload = refMappedOrderPayload({ testCodes: [{ code: serviceCode }], devices: [deviceSerial], integrationId: removedId })
+      const response = await owner.api.post('/orders', payload)
+      expect(answer('order', response)).toEqual({ route: 'order', ...notFound })
+      expect((await mock.get(`/__control__/orders/${payload.requisitionId as string}`)).status).toBe(404)
+    })
+
+    /* "Its orders stay in DMI": the removal deletes none of them, and the order is still the integration's. Without this
+     * check, a removal that took the orders with it would show only as the dmi-api#434 tripwire firing, as if that
+     * defect were fixed. */
+    it('its order stays in DMI, still under the removed integration', async () => {
+      const rows = await query<{ id: string, integrationId: string }>(
+        'SELECT `id`, `integrationId` FROM `order` WHERE `id` = ?',
+        [removedOrderId],
+      )
+      expect(rows.map(({ id, integrationId }) => ({ id, integrationId }))).toEqual([{ id: removedOrderId, integrationId: removedId }])
+    })
+
+    /* The log (dmi-api#306), newest first: the delete, by the admin (`Admin`, the jwt strategy's subject), with no
+     * error, since the engine answered the stop; then the stop and the start before it; and first of all its create, by
+     * the organization that made it (dmi-api#436). */
+    it("its log's newest entry is the delete, by the admin, with no error", async () => {
+      expect(await readLog(removedId)).toEqual({
+        total: 4,
+        entries: [
+          { action: 'delete', actorType: 'admin', actor: 'Admin', error: null },
+          { action: 'stop', actorType: 'admin', actor: 'Admin', error: null },
+          { action: 'start', actorType: 'admin', actor: 'Admin', error: null },
+          { action: 'create', actorType: 'organization', actor: organizationName, error: null },
+        ],
+      })
+    })
+
+    it('a second delete answers 404, and adds nothing to the log', async () => {
+      expect(answer('admin delete', await admin.delete(`/admin/integrations/${removedId}`)))
+        .toEqual({ route: 'admin delete', ...notFound })
+      expect((await readLog(removedId)).total).toBe(4)
+    })
+
+    /* The route stops the integration in the engine (the engine's Remove), not only in dmi-api's database. `running` is
+     * removed while it polls, and from then on neither it nor `removed`, whose refused starts above must not have
+     * reached the engine, may poll again.
+     *
+     * The race: a poll the engine had already taken up when the Remove arrived can still reach the mock after the
+     * delete has answered. The engine answers the Remove only once it has removed the repeatable jobs, so nothing is
+     * scheduled after that answer; a poll already under way reaches the mock within milliseconds, and a run that was
+     * already queued runs at most one interval later and schedules no other. So the counts are taken one interval and
+     * two seconds after the delete answered, and must not move in the three intervals after that. An integration whose
+     * jobs were left in place polls about three times on each channel in that window. */
+    it('removed while it still polls: 200, and from then on the engine polls for neither integration', async () => {
+      const before = await pollsOf(usernames.running)
+      const polling = await pollUntil(
+        async () => await pollsOf(usernames.running),
+        ({ results, orders }) => results > before.results && orders > before.orders,
+        2 * pollMs + 10_000,
+        500,
+      )
+      expect({ resultsPolled: polling.results > before.results, ordersPolled: polling.orders > before.orders })
+        .toEqual({ resultsPolled: true, ordersPolled: true })
+
+      const removed = await admin.delete(`/admin/integrations/${runningId}`)
+      expect({ status: removed.status, text: removed.text }).toEqual({ status: 200, text: '' })
+
+      await sleep(pollMs + 2_000)
+      const settled = await pollsOfBoth()
+      await sleep(3 * pollMs)
+      const later = await pollsOfBoth()
+      console.log(`[idexx-scenario] polls after the removals -> ${JSON.stringify(settled)}, three intervals later ${JSON.stringify(later)}`)
+      expect(later).toEqual(settled)
+
+      expect((await readLog(runningId)).entries).toEqual([
+        { action: 'delete', actorType: 'admin', actor: 'Admin', error: null },
+        { action: 'start', actorType: 'admin', actor: 'Admin', error: null },
+        { action: 'create', actorType: 'organization', actor: organizationName, error: null },
+      ])
+    }, 6 * pollMs + 40_000)
+
+    /* The organization's own delete, DELETE /integrations/:id with its API key: the route the PIMS would call to remove
+     * an integration itself. Stopped first with the same key, as the Admin UI requires. It answers 204; the same reads,
+     * starts and restarts as after the admin's delete answer 404 afterwards, as does a second delete; it leaves both
+     * lists; and the log names the organization. */
+    it("the organization's own delete: 204, then 404, out of both lists, and logged under the organization's name; another organization's key cannot delete it", async () => {
+      for (const [action, ok] of [['start', 'Integration started'], ['stop', 'Integration stopped']]) {
+        const response = await owner.api.post(`/integrations/${deletedId}/${action}`)
+        expect({ action, status: response.status, body: response.body }).toEqual({ action, status: 201, body: { ok } })
+      }
+      /* Another organization (the loop's own) cannot delete it: for its key the integration does not exist. It stays
+       * listed for its owner. */
+      expect(answer("another organization's delete", await org.api.delete(`/integrations/${deletedId}`)))
+        .toEqual({ route: "another organization's delete", ...notFound })
+      expect(await listed()).toEqual({ admin: [deletedId], organization: [deletedId] })
+
+      const deleted = await owner.api.delete(`/integrations/${deletedId}`)
+      expect({ status: deleted.status, text: deleted.text }).toEqual({ status: 204, text: '' })
+
+      const answers = [
+        answer('admin read', await admin.get(`/admin/integrations/${deletedId}`)),
+        answer('admin start', await admin.post(`/admin/integrations/${deletedId}/start`)),
+        answer('organization read', await owner.api.get(`/integrations/${deletedId}`)),
+        answer('organization start', await owner.api.post(`/integrations/${deletedId}/start`)),
+        answer('admin restart', await admin.post(`/admin/integrations/${deletedId}/restart`)),
+        answer('organization restart', await owner.api.post(`/integrations/${deletedId}/restart`)),
+        answer('organization delete', await owner.api.delete(`/integrations/${deletedId}`)),
+      ]
+      expect(answers).toEqual(
+        ['admin read', 'admin start', 'organization read', 'organization start', 'admin restart', 'organization restart',
+          'organization delete'].map((route) => ({ route, ...notFound })),
+      )
+      expect(await listed()).toEqual({ admin: [], organization: [] })
+
+      expect(await readLog(deletedId)).toEqual({
+        total: 4,
+        entries: [
+          { action: 'delete', actorType: 'organization', actor: organizationName, error: null },
+          { action: 'stop', actorType: 'organization', actor: organizationName, error: null },
+          { action: 'start', actorType: 'organization', actor: organizationName, error: null },
+          { action: 'create', actorType: 'organization', actor: organizationName, error: null },
+        ],
+      })
+    }, 60_000)
+
+    /* Tripwire (dmi-api#434). The removed integration's order stays in DMI, and the PIMS still holds its id. Reading it
+     * (GET /orders/:id), asking for its results (GET /orders/:id/result.json) and cancelling it (DELETE /orders/:id)
+     * must not fail because the integration was removed. Today each answers 500: once the integration is soft-deleted,
+     * the order's `integration` relation loads as null, and getOrder, getOrderResults and cancelOrder in dmi-api's
+     * orders.service.ts destructure it. What they should answer is dmi-api#434's to decide, so the read and the cancel
+     * are held only to "not a 5xx".
+     *
+     * The results read is held to what it answered while the integration was live. result.json asks the engine for the
+     * order's results, and for this order, which has none, that answer is already a 500 before the removal (an engine
+     * defect, tracked privately). So the results read passes as "not a 5xx" or as that same answer, and stays red only
+     * for a failure the removal caused.
+     *
+     * One tripwire for the three routes: it fires once none of them fails because of the removal, so a fix of only some
+     * of them leaves it silent. The Admin UI's remove dialog states that the PIMS can no longer cancel or read these
+     * orders: whoever fixes dmi-api#434 updates that text too. */
+    tripwire('dmi-api#434', "the removed integration's order is read, asked for its results and cancelled without a failure the removal caused", async () => {
+      const answers = {
+        read: await owner.api.get(`/orders/${removedOrderId}`),
+        results: await owner.api.get(`/orders/${removedOrderId}/result.json`),
+        cancel: await owner.api.delete(`/orders/${removedOrderId}`),
+      }
+      const seen = Object.fromEntries(Object.entries(answers).map(([route, response]) =>
+        [route, { status: response.status, message: response.body?.message }]))
+      console.log(`[idexx-scenario] the removed integration's order -> ${JSON.stringify(seen)}; results before the removal ${JSON.stringify(liveResults)}`)
+      expect({
+        read: answers.read.status < 500,
+        results: answers.results.status < 500 ||
+          (seen.results.status === liveResults.status && seen.results.message === liveResults.message),
+        cancel: answers.cancel.status < 500,
+      }).toEqual({ read: true, results: true, cancel: true })
+    }, 30_000)
   })
 })
 
@@ -1972,7 +3091,7 @@ describe('the loop outlives its broker, Redis and engine going away (service con
 
     const completed = await pollUntil(async () => await orderStatus(orderId), (status) => status === 'COMPLETED', 60_000, 1_000)
     expect(completed).toBe('COMPLETED')
-  }, 30_000 + 4 * 3_000 + 120_000 + 60_000 + 30_000)
+  }, 30_000 + 4 * pollMs + 120_000 + 60_000 + 30_000)
 
   /* ---- dmi-api#367 guard ----
    *
@@ -2052,6 +3171,85 @@ describe('the loop outlives its broker, Redis and engine going away (service con
     expect({ overlappingAfter: overlappingAfter.map(({ status }) => status), held: split(overlappingAfter) })
       .toEqual({ overlappingAfter: [200, 200], held: true })
   }, 120_000)
+
+  /* ---- nominal-systems/dmi-api#436: an update answers while the broker is down ----
+   *
+   * When an integration's options change (PATCH /integrations/:id) or its provider configuration does
+   * (PUT /providers/:providerId/configurations/:id), dmi-api tells the engine of each running integration with an MQTT
+   * event (IntegrationsService.updateJobs). An event expects no reply, and dmi-api has always sent it and answered
+   * the request without waiting for the publish: with the broker down, mqtt.js queues the event until it reconnects,
+   * and the request is answered in milliseconds all the same. nominal-systems/dmi-api#436 as proposed waits for the
+   * publish, so with the broker down both requests go unanswered until the broker is back. This test pins the
+   * answer: both requests, sent to this describe's running integration with the broker stopped, are answered 200
+   * within a few seconds. The bodies carry the options and the configuration the integration already has.
+   *
+   * What the engine does with an update sent during the outage is not asserted here: this test is about the
+   * answer. After the broker is back, the test waits until a device lookup is answered, which needs an engine
+   * on the broker again, and until the integration polls again, so the test after it starts from a working loop. */
+  it('an options update and a configuration update on a running integration are answered while the broker is down (nominal-systems/dmi-api#436)', async () => {
+    const faults = serviceFaults()
+    const answerWithinMs = 5_000
+    const quick = org.api.withTimeout(answerWithinMs)
+    const send = async (route: string, request: () => Promise<ApiResponse>): Promise<{ route: string, answer: string, ms: number }> => {
+      const started = Date.now()
+      try {
+        const response = await request()
+        return { route, answer: `HTTP ${response.status}`, ms: Date.now() - started }
+      } catch (error) {
+        return { route, answer: `no answer within ${answerWithinMs} ms (${(error as Error).name})`, ms: Date.now() - started }
+      }
+    }
+    /* dmi-api tells the engine of an update only for a running integration. */
+    const before = expectOk<{ status: string }>(await org.api.get(`/integrations/${org.integrationId}`), 'read the integration').status
+    expect({ integration: before }).toEqual({ integration: 'RUNNING' })
+
+    let stopped: Disruption
+    let answers: Array<{ route: string, answer: string, ms: number }>
+    try {
+      stopped = await faults.stop(BROKER)
+      /* dmi-api's MQTT client sees the connection close at once; a second for it to be offline for sure. */
+      await sleep(1_000)
+      answers = [
+        await send('PATCH /integrations/:id', async () => await quick.patch(`/integrations/${org.integrationId}`, {
+          integrationOptions: { username: env.idexx.username, password: env.idexx.password, locale: env.idexx.locale },
+        })),
+        await send('PUT /providers/idexx/configurations/:id', async () => await quick.put(`/providers/idexx/configurations/${org.providerConfigurationId}`, {
+          configuration: {
+            orderingBaseUrl: env.idexx.orderingBaseUrl,
+            resultBaseUrl: env.idexx.resultBaseUrl,
+            'X-Pims-Id': env.idexx.pimsId,
+            'X-Pims-Version': env.idexx.pimsVersion,
+          },
+        })),
+      ]
+    } finally {
+      await faults.restore(BROKER)
+    }
+    console.log(`[idexx-scenario] updates with the broker stopped -> ${JSON.stringify(answers)}`)
+
+    /* The loop is whole again before anything is asserted: an engine answers on the broker, and the integration polls. */
+    const lookups = await pollUntil(
+      async () => (await org.api.get(`/providers/idexx/devices?integrationId=${org.integrationId}`)).status,
+      (status) => status === 200,
+      60_000,
+      1_000,
+    )
+    const pollsOf = async (): Promise<number> =>
+      expectOk<{ polls: Record<string, { results: number }> }>(await mock.get('/__control__/polls'), 'read the mock poll counts').polls[env.idexx.username]?.results ?? 0
+    const polledBefore = await pollsOf()
+    const polledAfter = await pollUntil(pollsOf, (count) => count > polledBefore, 4 * pollMs + 10_000, 500)
+    expect({ deviceLookupAfterTheBroker: lookups, pollingAfterTheBroker: polledAfter > polledBefore }).toEqual({
+      deviceLookupAfterTheBroker: 200,
+      pollingAfterTheBroker: true,
+    })
+
+    expect(stopped.containers).toEqual([`${env.composeProject}-${BROKER}-1`])
+    /* THE POINT OF THIS TEST: each route answered, and within the bound. */
+    expect(answers.map(({ route, answer }) => ({ route, answer }))).toEqual([
+      { route: 'PATCH /integrations/:id', answer: 'HTTP 200' },
+      { route: 'PUT /providers/idexx/configurations/:id', answer: 'HTTP 200' },
+    ])
+  }, 2 * 5_000 + 60_000 + 4 * pollMs + 10_000 + 60_000)
 
   /* ---- dmi-api#399 guard ----
    *

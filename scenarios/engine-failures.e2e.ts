@@ -1,6 +1,6 @@
 import { randomUUID } from 'crypto'
-import { ApiClient } from '../src/api-client'
-import { seedOrganization, SeededOrg } from '../src/seed'
+import { ApiClient, expectOk } from '../src/api-client'
+import { adminLogin, seedOrganization, SeededOrg } from '../src/seed'
 import { closePool } from '../src/sql'
 
 /* What dmi-api tells the caller when the engine behind a provider route does not answer. The fast
@@ -66,4 +66,54 @@ describe('engine failures', () => {
     expect(response.body.message).toBe('The integration was not found')
     expect(Date.now() - started).toBeLessThan(1_500)
   })
+
+  /* dmi-api#342: the Admin UI's Remove calls DELETE /admin/integrations/:id, which asks the engine to stop the
+   * integration and then soft-deletes it whether or not the stop worked, recording the stop's failure in the delete's
+   * log entry. So the route answers 200 for an integration whose engine never answered: it is gone from dmi-api, and
+   * its engine may still be polling for it. That is why the UI removes only a STOPPED or NEW integration. Here no engine
+   * answers, so the stop times out; the log's delete must name the failed stop and its cause. A new integration of its
+   * own, since the tests above read the organization's. The idexx loop pins the rest of the removal against a real
+   * engine. */
+  it('DELETE /admin/integrations/:id still deletes an integration whose engine never answers, and its log names the failed stop', async () => {
+    const admin = await adminLogin(ApiClient.create())
+    const { id } = expectOk<{ id: string }>(
+      await org.api.post('/integrations', {
+        practiceId: org.practiceId,
+        providerConfigurationId: org.providerConfigurationId,
+        integrationOptions: { apiKey: `demo-key-${randomUUID().slice(0, 8)}` },
+      }),
+      'create the integration to remove',
+    )
+
+    const removed = await admin.delete(`/admin/integrations/${id}`)
+    expect({ status: removed.status, text: removed.text }).toEqual({ status: 200, text: '' })
+    expect((await admin.get(`/admin/integrations/${id}`)).status).toBe(404)
+
+    const log = expectOk<{ total: number, data: Array<{ action: string, actorType: string, actor: string, error: string | null }> }>(
+      await admin.get(`/admin/integrations/${id}/log`),
+      'read the integration log',
+    )
+    console.log(`[engine-failures] the removed integration's log -> ${JSON.stringify(log.data)}`)
+    const organizationName = expectOk<{ name: string }>(
+      await org.jwt.get(`/organizations/${org.organizationId}`),
+      'read the organization',
+    ).name
+    /* Newest first: the delete, then its create (dmi-api#436). Compared whole, so that a short log fails on its
+     * entries rather than on reading one that is not there. */
+    expect({
+      total: log.total,
+      entries: log.data.map(({ action, actorType, actor, error }) => ({ action, actorType, actor, error })),
+    }).toEqual({
+      total: 2,
+      entries: [
+        {
+          action: 'delete',
+          actorType: 'admin',
+          actor: 'Admin',
+          error: expect.stringMatching(new RegExp(`stopping integration ${id}\\b.*did not respond in time`)),
+        },
+        { action: 'create', actorType: 'organization', actor: organizationName, error: null },
+      ],
+    })
+  }, 30_000)
 })

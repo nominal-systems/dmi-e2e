@@ -32,9 +32,9 @@ import { closePool, countOrdersForOrganization } from '../src/sql'
  *     dummy by design) but requires them to be PRESENT.
  *   - There is no confirmOrder browser handshake — placement is a single POST, so the order is
  *     SUBMITTED the moment it lands and there is no separate submit step to assert.
- *   - The poll interval is hardcoded to 30s in the integration and is NOT env-tunable (idexx exposes
- *     IDEXX_*_POLLING_INTERVAL_MS), so the completion wait below budgets whole intervals. A slow
- *     pass here is the poll cadence, not a hang.
+ *   - The polls run every ANTECH_*_POLLING_INTERVAL_MS, which the compose profile dials down from
+ *     the integration's 30 s to 3 s (HARNESS_ANTECH_V3_POLL_MS), as it does idexx's. The completion
+ *     wait below is still sized for 30 s.
  *
  * A note on the mock, because it is what makes these assertions worth anything: it VALIDATES the
  * order it receives rather than defaulting the missing bits. A mock that substituted its own
@@ -42,9 +42,11 @@ import { closePool, countOrdersForOrganization } from '../src/sql'
  * its own invention — and because dmi-api reconciles results on patient name + client last name, the
  * whole loop would stay green with a broken integration. Missing fields are a 400 instead. */
 
-/* The integration's Bull jobs repeat every 30s (hardcoded). A result seeded just after a tick waits
- * a full interval, and the job is only scheduled once the integration has handled the start event —
- * so allow three intervals plus slack before calling the loop broken. */
+/* Three of the integration's default 30 s intervals plus slack before calling the loop broken: a
+ * result seeded just after a tick waits a full interval, and the job is only scheduled once the
+ * integration has handled the start event. Sized for the default rather than the 3 s the harness
+ * sets, so that the loop still closes against an integration older than its
+ * ANTECH_*_POLLING_INTERVAL_MS. A wait ends when its state arrives, so a green run never spends it. */
 const COMPLETION_WAIT_MS = 120_000
 
 /* The analyte ids the mock reports on. They are the mock's own invented codes (Antech's real analyte
@@ -306,9 +308,9 @@ describe('antech-v3 full-stack (classic Antech mock)', () => {
        * the mock's order status to completed, and an order the orders poll has not yet acknowledged
        * is still on the orders feed — so a result seeded before the poll's first tick lets the orders
        * channel (which applies no identity guard and files no report) complete the order in that
-       * tick, while the report is filed only when the results poll fires, up to 30 s later. CI bit on
-       * exactly that: COMPLETED after 16 s, the report still REGISTERED and no report:updated event
-       * when the next two tests read them. Wait for the orders poll to see and acknowledge the order
+       * tick, while the report is filed only when the results poll fires, up to an interval later
+       * (30 s, before the harness could dial it down). CI bit on exactly that: COMPLETED after 16 s,
+       * the report still REGISTERED and no report:updated event when the next two tests read them. Wait for the orders poll to see and acknowledge the order
        * at SUBMITTED first; after the ack the mock never offers it on the orders feed again. */
       const acked = await pollUntil(
         async () => expectOk<{ orderAcked: boolean }>(
@@ -324,7 +326,7 @@ describe('antech-v3 full-stack (classic Antech mock)', () => {
       /* Deterministic completion: the mock holds no results until a test seeds one, so the labResult
        * poll stays empty until this point. Seed a synthetic final ('F') result for this order; the
        * integration's next results poll then pulls the XML, maps it and pushes it back to dmi-api.
-       * This is the slow step — up to a full 30s hardcoded interval before the poll even fires. */
+       * This is the slow step — up to a full poll interval before the poll even fires. */
       expectOk(
         await mock.post(`/__control__/orders/${requisitionId}/results`, {}),
         'seed a result at the mock',
