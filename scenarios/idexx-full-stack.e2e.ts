@@ -3,7 +3,7 @@ import { ApiClient, ApiResponse, expectOk, Query } from '../src/api-client'
 import { appPortInUse, DmiApiScriptRun, runDmiApiScript, runningDmiApi } from '../src/dmi-api'
 import { appEnv, env } from '../src/env'
 import { clearFailPoints, closeMongo, failInserts } from '../src/mongo'
-import { pollUntil, waitForEvents, waitForReportStatus } from '../src/poll'
+import { pollUntil, waitForEvents, waitForOrderStatus, waitForReportStatus } from '../src/poll'
 import { lookupRefCode } from '../src/refs'
 import { adminLogin, orderPayload, OrderPayloadOverrides, seedOrganization, SeededOrg } from '../src/seed'
 import {
@@ -2888,7 +2888,10 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
  *
  * Merged changes that make the stack survive losing one of its services, each pinned end to end:
  * Redis frozen and resumed (dmi-engine-idexx-integration#74), Redis emptied and the operator's
- * repair pass (dmi-api#346), the broker restarted (dmi-api#367). The faults come from src/services.ts,
+ * repair pass (dmi-api#346), the broker restarted (dmi-api#367), updates answered while the broker
+ * is down (nominal-systems/dmi-api#436), a result that arrives while the broker is down
+ * (nominal-systems/dmi-engine-idexx-integration#90), and dmi-api stopped with a request in flight
+ * (dmi-api#399). The faults come from src/services.ts,
  * scoped to this slot's compose project, each restored in the test's `finally` and again by
  * `afterEach`, so that a test that fails or times out midway still hands the next one a whole stack.
  *
@@ -2897,7 +2900,10 @@ describe('idexx full-stack (VetConnect Plus mock)', () => {
  * the mock serves its one active results batch to whichever integration polls first (every one uses
  * the harness's credentials), so another one polling would take this describe's results. The faults
  * run least disruptive first: the Redis pause, then the flush, whose pass re-registers the polling
- * jobs whatever the pause left behind, then the broker restart, which needs no polling at all. */
+ * jobs whatever the pause left behind, then the broker restart, which needs no polling at all. After
+ * it come the two broker stops, which do need polling: the updates, whose test checks that polling
+ * resumes, and the result seeded while the broker is down. The SIGTERM to dmi-api comes last (its
+ * test says why). */
 describe('the loop outlives its broker, Redis and engine going away (service control)', () => {
   /* The integration's compose service: two replicas (HARNESS_IDEXX_REPLICAS). */
   const ENGINE = 'dmi-engine-idexx-integration'
@@ -3250,6 +3256,127 @@ describe('the loop outlives its broker, Redis and engine going away (service con
       { route: 'PUT /providers/idexx/configurations/:id', answer: 'HTTP 200' },
     ])
   }, 2 * 5_000 + 60_000 + 4 * pollMs + 10_000 + 60_000)
+
+  /* ---- nominal-systems/dmi-engine-idexx-integration#90 guard ----
+   *
+   * The engine hands dmi-api each results batch as two MQTT messages, then confirms the batch at IDEXX, and IDEXX
+   * never serves a confirmed batch again. Before nominal-systems/dmi-engine-idexx-integration#97 the engine sent the
+   * two messages without waiting for them to be published, and confirmed the batch at once. With the broker down,
+   * mqtt.js kept the messages in the engine's memory until it reconnected, while IDEXX already had the batch
+   * confirmed: an engine restart in between lost the results for good (nominal-systems/dmi-engine-idexx-integration#72,
+   * nominal-systems/dmi-engine-idexx-integration#90). Since nominal-systems/dmi-engine-idexx-integration#97 the engine
+   * confirms a batch only once both messages are published, so a batch fetched while the broker is down stays at
+   * IDEXX, and a poll after the broker is back delivers it and confirms it.
+   *
+   * Read from the provider's side, in the mock's batch ledger. With the broker stopped, a result is seeded, and the
+   * test waits until a second poll has fetched its batch: the second fetch shows that a whole poll had fetched it and
+   * ended without a confirm. The batch must not be confirmed by then. Against the engine before the fix the first poll
+   * confirms it (served once, confirms [200]), and that ends the wait.
+   *
+   * Then the broker is restored, with the batch held at the mock until dmi-api receives again. After a restart dmi-api
+   * subscribes to the engines' topics anew when it reconnects, and a message published before then reaches nobody, so
+   * which side reconnects first must not decide what this test reads. Every results poll is answered 503 from before
+   * the restore until dmi-api has stored the audit record (`raw_data`) of one of those 503 polls. A poll answered 503 was made while the broker was
+   * down or later, so dmi-api received its record after the broker was back; and dmi-api subscribes to all of its
+   * topics again in one request, the results' two with `raw_data`. Then the batch is let go: it must be confirmed
+   * exactly once, the order COMPLETED, its report FINAL, and the PIMS sees one `report:updated`.
+   *
+   * It needs polling: the dmi-api#346 test leaves it running, and the dmi-api#436 test before this one waits for a
+   * poll after its own outage. The order is placed with the broker up, so that placeOrder's SUBMITTED, the engine's
+   * reply over the broker, shows both on it before the broker is stopped. Whatever happens, the test ends with the
+   * feed let go (by the hold's arming id) and, as the dmi-api#436 test does, waits for a device lookup to answer and
+   * asserts that it did, so the test after it starts from a working loop, and a loop that did not recover is reported
+   * here. */
+  it('a result that arrives while the broker is down is confirmed at IDEXX only once the broker is back, and reported once (nominal-systems/dmi-engine-idexx-integration#90)', async () => {
+    const faults = serviceFaults()
+    type LedgerBatch = { batchId: string, requisitionIds: string[], served: number, confirms: number[] }
+    const batchesFor = async (requisitionId: string): Promise<LedgerBatch[]> =>
+      expectOk<{ batches: LedgerBatch[] }>(await mock.get('/__control__/batches'), 'read the mock results-batch ledger')
+        .batches.filter((batch) => batch.requisitionIds.includes(requisitionId))
+        .map(({ batchId, requisitionIds, served, confirms }) => ({ batchId, requisitionIds, served, confirms }))
+    /* This integration's audit records of a results poll answered 503, stored since `since`. */
+    const heldPollsRecordedSince = async (since: number): Promise<Array<{ url: string, status: number }>> =>
+      expectOk<{ data: Array<{ url: string, status: number }> }>(
+        await admin.get('/admin/external-requests', {
+          providers: 'idexx',
+          integrationId: org.integrationId,
+          startDate: new Date(since).toISOString(),
+          page: 1,
+          limit: 200,
+        }),
+        'read the idexx audit trail',
+      ).data.filter((record) => record.status === 503 && /results\/latest/.test(record.url))
+    const { orderId, requisitionId } = await placeOrder()
+
+    let stopped: Disruption
+    let duringOutage: LedgerBatch[]
+    let heldAt = 0
+    let heldPollsRecorded: Array<{ url: string, status: number }> = []
+    let holdId: number | undefined
+    let lookupAfterTheBroker: number | string = 'not looked up'
+    try {
+      try {
+        stopped = await faults.stop(BROKER)
+        expectOk(await mock.post(`/__control__/orders/${requisitionId}/results`, {}), 'seed a result with the broker stopped')
+        /* Until a second poll has fetched the batch, or a poll has confirmed it. */
+        duringOutage = await pollUntil(
+          async () => await batchesFor(requisitionId),
+          (batches) => batches.some((batch) => batch.served >= 2 || batch.confirms.length > 0),
+          10 * pollMs + 10_000,
+          250,
+        )
+        heldAt = Date.now()
+        holdId = expectOk<{ scenario: { id: number } }>(
+          await mock.post('/__control__/scenarios', { key: 'resultsLatest', status: 503, body: { message: 'held while the broker comes back' } }),
+          'hold the results feed while the broker comes back',
+        ).scenario.id
+      } finally {
+        await faults.restore(BROKER)
+      }
+      heldPollsRecorded = await pollUntil(async () => await heldPollsRecordedSince(heldAt), (records) => records.length > 0, 60_000, 500)
+    } finally {
+      /* By the arming's id, so a cleanup that runs late cannot disarm a later test's scenario on the key. */
+      if (holdId !== undefined) await mock.delete(`/__control__/scenarios/resultsLatest?id=${holdId}`).catch(() => undefined)
+      /* The loop whole again before the next test, whatever happened above; asserted below, so a loop
+       * that did not recover is reported here rather than by the test after this one. */
+      lookupAfterTheBroker = await pollUntil(
+        async () => (await org.api.get(`/providers/idexx/devices?integrationId=${org.integrationId}`)).status,
+        (status) => status === 200,
+        60_000,
+        1_000,
+      ).catch((error) => `no answer: ${String(error)}`)
+    }
+    console.log(`[idexx-scenario] a result seeded with the broker stopped -> ledger during the outage ${JSON.stringify(duringOutage)}; held polls dmi-api recorded after the restore: ${heldPollsRecorded.length}; device lookup after the restore: ${lookupAfterTheBroker}`)
+    expect(stopped.containers).toEqual([`${env.composeProject}-${BROKER}-1`])
+    /* THE POINT OF THIS TEST: while the broker was down, polls fetched the batch, and none confirmed it. */
+    expect(duringOutage.map((batch) => ({ fetchedTwiceWhileTheBrokerWasDown: batch.served >= 2, confirmsWhileTheBrokerWasDown: batch.confirms })))
+      .toEqual([{ fetchedTwiceWhileTheBrokerWasDown: true, confirmsWhileTheBrokerWasDown: [] }])
+    /* dmi-api received again before the batch was let go, and the device round trip answers. */
+    expect({ dmiApiReceivedAHeldPollsRecord: heldPollsRecorded.length > 0, deviceLookupAfterTheBroker: lookupAfterTheBroker })
+      .toEqual({ dmiApiReceivedAHeldPollsRecord: true, deviceLookupAfterTheBroker: 200 })
+
+    /* The batch let go: a poll delivers it and confirms it. */
+    const confirmed = await pollUntil(
+      async () => await batchesFor(requisitionId),
+      (batches) => batches.some((batch) => batch.confirms.length > 0),
+      60_000,
+      500,
+    )
+    expect({ confirmsAfterTheBrokerWasBack: confirmed.map((batch) => batch.confirms) }).toEqual({ confirmsAfterTheBrokerWasBack: [[200]] })
+    await waitForOrderStatus(org.api, orderId, 'COMPLETED', { label: 'after the broker came back' })
+    const report = await waitForReportStatus(org.api, orderId, 'FINAL', { label: 'after the broker came back' })
+    await waitForEvents(org.api, { orderId, reportId: report.id }, ['report:updated'], { label: 'after the broker came back' })
+    /* Two more poll intervals, so that a second confirm would show. (A second delivery of an unchanged report sends
+     * the PIMS nothing since dmi-api#410, so the event count is what the PIMS sees, not how often it was delivered.) */
+    await sleep(2 * pollMs)
+    const settled = await batchesFor(requisitionId)
+    const events = await waitForEvents(org.api, { orderId, reportId: report.id }, ['report:updated'])
+    console.log(`[idexx-scenario] after the broker came back -> ledger ${JSON.stringify(settled)}, events ${JSON.stringify(events.map((event) => event.type))}`)
+    expect({
+      confirms: settled.map((batch) => batch.confirms),
+      reportUpdatedEvents: events.filter((event) => event.type === 'report:updated').length,
+    }).toEqual({ confirms: [[200]], reportUpdatedEvents: 1 })
+  }, 30_000 + (10 * pollMs + 10_000) + 60_000 + 60_000 + 60_000 + 60_000 + 60_000 + 3 * 20_000 + 2 * pollMs + 30_000)
 
   /* ---- dmi-api#399 guard ----
    *
