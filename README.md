@@ -535,7 +535,10 @@ order placement get their replies again, at worst after one timeout, including t
 at once (dmi-api#367); and with the broker stopped, an update of a running integration's options and
 one of its provider configuration are each answered 200 within 5 s, as dmi-api answers them without
 waiting for the engine's update event to be published
-([dmi-api#436](https://github.com/nominal-systems/dmi-api/pull/436)). Its last test sends dmi-api a
+([dmi-api#436](https://github.com/nominal-systems/dmi-api/pull/436)); and a result that arrives while
+the broker is down is not confirmed at IDEXX until the broker is back, then confirmed once and
+reported once ([dmi-engine-idexx-integration#90](https://github.com/nominal-systems/dmi-engine-idexx-integration/issues/90),
+fixed by [dmi-engine-idexx-integration#97](https://github.com/nominal-systems/dmi-engine-idexx-integration/pull/97)). Its last test sends dmi-api a
 SIGTERM with a device lookup held in flight at the mock: the lookup gets its answer after dmi-api has
 stopped taking connections, and dmi-api exits within `SHUTDOWN_TIMEOUT_MS` and is started again
 ([dmi-api#399](https://github.com/nominal-systems/dmi-api/pull/399)). Which way it exits is not
@@ -1186,8 +1189,9 @@ scenarios/
                               flight deliver a batch once (dmi-engine-idexx-integration#88); the loop
                               outlives Redis frozen (dmi-engine-idexx-integration#74) and flushed
                               (dmi-api#346), the broker restarted (dmi-api#367), updates answered with
-                              the broker stopped (dmi-api#436) and dmi-api stopped with a request in
-                              flight (dmi-api#399); an organization starts and stops
+                              the broker stopped (dmi-api#436), a result held at IDEXX through a broker
+                              outage (dmi-engine-idexx-integration#90) and dmi-api stopped with a
+                              request in flight (dmi-api#399); an organization starts and stops
                               its own integration with its API key, read from the provider's side
                               (dmi-api#424); the integration's log names who started, stopped and
                               deleted it (dmi-api#306), and who created and updated it, the Admin
